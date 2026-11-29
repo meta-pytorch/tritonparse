@@ -11,7 +11,11 @@ import {
 import ToggleSwitch from "../components/ToggleSwitch";
 import TruncatedValue from "../components/TruncatedValue";
 import { DocumentTextIcon, ChevronRightIcon } from "../components/icons";
-import { changedMetadataKeys, formatMetadataValue } from "../utils/metadataDiff";
+import {
+  changedMetadataKeys,
+  describeMetadataChange,
+  formatMetadataValue,
+} from "../utils/metadataDiff";
 
 /**
  * Collapse threshold for a value in the responsive metadata grid. Cells are as
@@ -250,6 +254,8 @@ interface MetadataItemProps {
   maxChars?: number;
   /** Set when the value differs from the previously selected same-name kernel. */
   changedFrom?: string;
+  /** Tooltip for a changed value, from describeMetadataChange. */
+  changedTitle?: string;
 }
 
 const MetadataItem: React.FC<MetadataItemProps> = ({
@@ -258,18 +264,13 @@ const MetadataItem: React.FC<MetadataItemProps> = ({
   span = 1,
   maxChars = GRID_CELL_MAX_CHARS,
   changedFrom,
+  changedTitle,
 }) => (
   <div
     className={`flex flex-col ${span > 1 ? `col-span-${span}` : ""} ${
       span === 0 ? "col-span-full" : ""
     } ${changedFrom !== undefined ? "bg-amber-100 rounded px-1 -mx-1" : ""}`}
-    title={
-      changedFrom !== undefined
-        ? changedFrom === ""
-          ? "Not present on the previously selected kernel"
-          : `Previously selected kernel: ${changedFrom}`
-        : undefined
-    }
+    title={changedFrom !== undefined ? changedTitle : undefined}
   >
     <span className="text-sm font-medium text-gray-500">{label}</span>
     <TruncatedValue
@@ -394,6 +395,11 @@ const KernelOverview: React.FC<KernelOverviewProps> = ({
       ? kernels[selection.previous]
       : undefined;
   const changedMetadata = changedMetadataKeys(previousKernel, kernel);
+  // Fields the previous kernel had that this one no longer has: they have no
+  // cell to highlight, so they are listed in the note instead.
+  const removedMetadataKeys = [...changedMetadata.keys()].filter(
+    (key) => !(kernel.metadata && key in kernel.metadata)
+  );
 
   return (
     <div className="p-6">
@@ -525,6 +531,8 @@ const KernelOverview: React.FC<KernelOverviewProps> = ({
                 <div className="mb-3 text-xs text-gray-600">
                   <span className="px-1 bg-amber-100 rounded">Highlighted</span> fields differ from
                   the previously selected kernel [{selection.previous}] with the same name.
+                  {removedMetadataKeys.length > 0 &&
+                    ` No longer present: ${removedMetadataKeys.join(", ")}.`}
                 </div>
               )}
               {/* Short fields in responsive grid */}
@@ -546,6 +554,10 @@ const KernelOverview: React.FC<KernelOverviewProps> = ({
                           .join(" ")}
                         value={formatMetadataValue(value)}
                         changedFrom={changedMetadata.get(key)}
+                        changedTitle={describeMetadataChange(
+                          changedMetadata.get(key) ?? "",
+                          selection.previous
+                        )}
                       />
                     );
                   })}
@@ -565,7 +577,7 @@ const KernelOverview: React.FC<KernelOverviewProps> = ({
                         className={`w-full ${changedMetadata.has(key) ? "bg-amber-100 rounded px-1 -mx-1" : ""}`}
                         title={
                           changedMetadata.has(key)
-                            ? `Changed from the previously selected kernel [${selection.previous}]`
+                            ? describeMetadataChange(changedMetadata.get(key) ?? "", selection.previous)
                             : undefined
                         }
                       >

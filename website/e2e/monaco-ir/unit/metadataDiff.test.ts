@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   changedMetadataKeys,
+  describeMetadataChange,
   formatMetadataValue,
 } from "../../../src/utils/metadataDiff.ts";
 
@@ -28,6 +29,22 @@ test("a key that exists on only one side counts as changed", () => {
   const next = { name: "add_kernel", metadata: { ...base.metadata, extra: [1, 2] } };
   assert.deepEqual([...changedMetadataKeys(base, next).keys()], ["extra"]);
   assert.equal(changedMetadataKeys(base, next).get("extra"), "");
+});
+
+test("a key that is gone from the current kernel counts as changed", () => {
+  const rest: Record<string, unknown> = { ...base.metadata };
+  delete rest.shared;
+  const next = { name: "add_kernel", metadata: rest };
+  const changed = changedMetadataKeys(base, next);
+  assert.deepEqual([...changed.keys()], ["shared"]);
+  assert.equal(changed.get("shared"), "0");
+});
+
+test("the tooltip text shows the old value for short and long fields alike", () => {
+  const long = "x".repeat(80);
+  assert.equal(describeMetadataChange("4", 1), "Previously selected kernel [1]: 4");
+  assert.equal(describeMetadataChange(long, 1), `Previously selected kernel [1]: ${long}`);
+  assert.equal(describeMetadataChange("", 1), "Not present on the previously selected kernel [1]");
 });
 
 test("different kernel names are not compared", () => {
