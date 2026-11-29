@@ -57,8 +57,14 @@ updates:
           - "minor"
           - "patch"
 
-    # Two grouped PRs (website-eslint, website-all) may be open at once.
-    open-pull-requests-limit: 5
+    # Only one grouped PR may be open at a time across both groups.
+    # This restores the pre-2026-11-18 limit of 1: with a limit of 5,
+    # Dependabot opened the website-eslint and website-all PRs
+    # simultaneously (#457 and #458), which is the PR multiplication
+    # the single limit was meant to prevent. The trade-off is that a
+    # stale grouped PR now blocks the other group until it is merged
+    # or closed, so grouped PRs should not be left sitting.
+    open-pull-requests-limit: 1
 
   # GitHub Actions were previously bumped by hand, which let
   # sync-wiki.yml stay on actions/checkout@v4 while the other
@@ -84,4 +90,5 @@ updates:
           - "major"
           - "minor"
           - "patch"
-    open-pull-requests-limit: 5
+    # One grouped PR at a time, same as the npm entry above.
+    open-pull-requests-limit: 1
