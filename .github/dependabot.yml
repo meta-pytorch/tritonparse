@@ -59,3 +59,29 @@ updates:
 
     # Two grouped PRs (website-eslint, website-all) may be open at once.
     open-pull-requests-limit: 5
+
+  # GitHub Actions were previously bumped by hand, which let
+  # sync-wiki.yml stay on actions/checkout@v4 while the other
+  # workflows moved to v6. Track them here so the whole set moves
+  # together; action majors ship infrequently, so a semiannual check
+  # batches them into at most two grouped PRs a year instead of a
+  # possible PR most months as individual actions release.
+  # pypa/gh-action-pypi-publish@release/v1 is a floating release
+  # branch, not a version tag, so Dependabot leaves it alone.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "semiannually"
+      time: "09:00"
+      timezone: "America/Los_Angeles"
+    commit-message:
+      prefix: "[dependabot]"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 5

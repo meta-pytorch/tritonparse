@@ -40,10 +40,10 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 10
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@v7
 
             - name: Set up Python 3.14
-              uses: actions/setup-python@v6
+              uses: actions/setup-python@v7
               with:
                   python-version: "3.14"
 
@@ -114,7 +114,7 @@ jobs:
             # 3.7.0+gitXXXXXXXX.
             TRITON_NIGHTLY_INDEX_URL: "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/Triton-Nightly/pypi/simple/"
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@v7
 
             - name: Mark workspace as safe for git
               # actions/checkout sets safe.directory in a *temporary* HOME
@@ -135,7 +135,7 @@ jobs:
                   echo "Using daily cache stamp: $DATE_STAMP"
 
             - name: Cache pip dependencies
-              uses: actions/cache@v5
+              uses: actions/cache@v6
               with:
                   # GitHub Actions sets HOME=/github/home in container jobs,
                   # so pip's default cache directory ($HOME/.cache/pip per
@@ -254,7 +254,7 @@ jobs:
             PYTHON_VERSION: "3.14"
             PYTORCH_CUDA_TAG: cu130
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@v7
 
             - name: Mark workspace as safe for git
               # See test-from-source for the rationale (setuptools-scm needs
@@ -269,7 +269,7 @@ jobs:
                   echo "Using daily cache stamp: $DATE_STAMP"
 
             - name: Cache pip dependencies
-              uses: actions/cache@v5
+              uses: actions/cache@v6
               with:
                   # See test-from-source for the rationale (HOME=/github/home
                   # in container jobs, pip cache lives there).
@@ -348,7 +348,7 @@ jobs:
             HIP_VISIBLE_DEVICES: "0"
             CUDA_VISIBLE_DEVICES: "0"
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@v7
 
             - name: Probe ROCm host
               run: |
@@ -388,7 +388,7 @@ jobs:
                   echo "Using daily cache stamp: $DATE_STAMP"
 
             - name: Cache pip dependencies
-              uses: actions/cache@v5
+              uses: actions/cache@v6
               with:
                   # Host-direct run (no container), so pip's cache is
                   # under the runner user's real HOME — NOT
