@@ -4,22 +4,23 @@ on:
   # This workflow can be manually triggered
   workflow_dispatch:
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages.
+# The deploy job below adds the Pages permissions it needs; the build job
+# only reads the repository.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
 concurrency:
   group: "pages-standalone"
   cancel-in-progress: false
 
+# Build and deploy are separate jobs for the same reasons as in
+# deploy-pages.yml: the deploy step's artifact metadata lookup needs
+# the uploaded artifact to be visible, and re-running a failed deploy
+# job must not upload a duplicate `github-pages` artifact.
 jobs:
-  build-and-deploy-standalone:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
 
     steps:
@@ -54,6 +55,17 @@ jobs:
         with:
           path: "./standalone-deploy"
 
+  deploy:
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
