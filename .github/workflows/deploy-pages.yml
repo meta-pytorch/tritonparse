@@ -7,11 +7,11 @@ on:
     types: [completed]
     branches: [main]
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages.
+# The deploy job below adds the Pages permissions it needs; the build job
+# only reads the repository.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
 # However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
@@ -19,15 +19,21 @@ concurrency:
   group: "pages"
   cancel-in-progress: false
 
+# Build and deploy are separate jobs, as in the GitHub Pages starter
+# workflow. Keeping actions/deploy-pages in its own job matters twice:
+# it gives the artifact service time to make the uploaded artifact
+# visible to the deploy step's metadata lookup (in a single job that
+# lookup ran ~0.3s after the upload finalized and intermittently found
+# zero artifacts), and re-running a failed deploy job no longer
+# re-uploads a second `github-pages` artifact, which made every re-run
+# of the old single-job workflow fail with "Multiple artifacts named
+# github-pages".
 jobs:
-  build-and-deploy:
+  build:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       (github.event.workflow_run.event == 'push' ||
        github.event.workflow_run.event == 'workflow_dispatch')
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
 
     steps:
@@ -59,6 +65,17 @@ jobs:
         with:
           path: "./website/dist"
 
+  deploy:
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
