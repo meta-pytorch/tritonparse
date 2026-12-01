@@ -52,7 +52,8 @@ Optional Environment Variables (with defaults):
                    - 0: Pass through test exit code (0=good, 1=bad, 125=skip)
                         Use this to find regression within compatible range
   PER_COMMIT_LOG   Write per-commit log files (default: 1, set to 0 to disable)
-  TRITON_BISECT_COMPILER  Compiler toolchain: clang (default) or gcc
+  TRITON_BISECT_COMPILER  Compiler toolchain for the LLVM and Triton builds:
+                          clang (default, links with lld) or gcc
                           Use gcc if conda clang rejects older LLVM code
 
 Example:
@@ -239,7 +240,8 @@ echo "=== Phase 1: Building LLVM $SHORT_LLVM ===" | log_output
 LLVM_BUILD_START=$(date +%s)
 
 # NOTE: These cmake args are forwarded to cmake via build-llvm-project.sh's
-# $@ passthrough. CC/CXX/LLD are derived from TRITON_BISECT_COMPILER above.
+# $@ passthrough, which replaces its defaults entirely, so the build dir and
+# source dir must be included. CC/CXX/LLD are derived from TRITON_BISECT_COMPILER above.
 echo "Using compilers: CC=$TRITON_BISECT_CC CXX=$TRITON_BISECT_CXX LLD=$LLVM_ENABLE_LLD" | log_output
 
 LLVM_CMAKE_ARGS=(
@@ -255,6 +257,8 @@ LLVM_CMAKE_ARGS=(
   -DCMAKE_EXPORT_COMPILE_COMMANDS=1
   -DLLVM_ENABLE_PROJECTS="mlir;llvm;lld"
   -DCMAKE_INSTALL_PREFIX="$TRITON_DIR/.llvm-project/install"
+  -B"$LLVM_BUILD_DIR"
+  "$TRITON_DIR/llvm-project/llvm"
 )
 
 if [ -n "$LOG_FILE" ]; then
@@ -284,8 +288,15 @@ echo "" | log_output
 echo "=== Phase 2: Building Triton with LLVM ===" | log_output
 TRITON_BUILD_START=$(date +%s)
 
+if [ "$TRITON_BISECT_COMPILER" = "gcc" ]; then
+  TRITON_BUILD_ENV=(TRITON_BUILD_WITH_CLANG_LLD=0 CC="$TRITON_BISECT_CC" CXX="$TRITON_BISECT_CXX")
+else
+  TRITON_BUILD_ENV=(TRITON_BUILD_WITH_CLANG_LLD=1)
+fi
+echo "Triton build env: ${TRITON_BUILD_ENV[*]}" | log_output
+
 if [ -n "$LOG_FILE" ]; then
-  TRITON_BUILD_WITH_CLANG_LLD=1 \
+  env "${TRITON_BUILD_ENV[@]}" \
   TRITON_BUILD_WITH_CCACHE=0 \
   LLVM_INCLUDE_DIRS="$LLVM_BUILD_DIR/include" \
   LLVM_LIBRARY_DIR="$LLVM_BUILD_DIR/lib" \
@@ -293,7 +304,7 @@ if [ -n "$LOG_FILE" ]; then
   make dev-install 2>&1 | tee -a "$LOG_FILE"
   TRITON_BUILD_CODE=${PIPESTATUS[0]}
 else
-  TRITON_BUILD_WITH_CLANG_LLD=1 \
+  env "${TRITON_BUILD_ENV[@]}" \
   TRITON_BUILD_WITH_CCACHE=0 \
   LLVM_INCLUDE_DIRS="$LLVM_BUILD_DIR/include" \
   LLVM_LIBRARY_DIR="$LLVM_BUILD_DIR/lib" \
