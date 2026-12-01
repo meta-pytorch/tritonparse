@@ -3,11 +3,69 @@
 import os
 import re
 from collections import defaultdict
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from tritonparse.tp_logger import get_logger
 
 logger = get_logger("SourceMapping")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceLocation:
+    """Source location of one IR line, as stored in ``source_mappings``.
+
+    Parsers build entries with this class and store ``to_dict()`` in their
+    mapping, so the mappings stay plain dicts: ``mapper.py`` later adds
+    ``{other_ir}_lines`` keys to them, and the website reads the JSON.
+
+    For inlined code (``is_callsite``), ``file``/``line``/``column`` describe the
+    callee, ``callsite_callee``/``callsite_caller`` are the immediate ``#loc``
+    ids, and ``inlined_at_*`` is the outermost frame (the line in the kernel).
+    """
+
+    file: str
+    line: int
+    column: int
+    ir_type: str
+    ir_line: int
+    kind: Optional[str] = None
+    is_callsite: bool = False
+    callsite_callee: Optional[str] = None
+    callsite_caller: Optional[str] = None
+    inlined_at_file: Optional[str] = None
+    inlined_at_line: Optional[int] = None
+    alias_name: Optional[str] = None
+    loc_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return the mapping entry in the existing JSON layout.
+
+        The IR line is written as ``f"{ir_type}_line"`` (e.g. ``"ptx_line"``),
+        unset optional fields are omitted, and key order is fixed.
+        """
+        d: Dict[str, Any] = {
+            "file": self.file,
+            "line": self.line,
+            "column": self.column,
+            f"{self.ir_type}_line": self.ir_line,
+        }
+        if self.kind is not None:
+            d["kind"] = self.kind
+        if self.is_callsite:
+            d["is_callsite"] = True
+            if self.callsite_callee is not None:
+                d["callsite_callee"] = self.callsite_callee
+                d["callsite_caller"] = self.callsite_caller
+            if self.inlined_at_line is not None:
+                d["inlined_at_file"] = self.inlined_at_file
+                d["inlined_at_line"] = self.inlined_at_line
+        if self.alias_name is not None:
+            d["alias_name"] = self.alias_name
+        if self.loc_id is not None:
+            d["loc_id"] = self.loc_id
+        return d
+
 
 # the definition of the #loc directive. they are in the bottom of the IR files
 # Example:#loc2 = loc("/tmp/torchinductor_yhao/yp/abcdef.py":20:28)
@@ -427,17 +485,16 @@ def extract_sass_mappings(sass_content: str) -> Dict[str, Dict[str, Any]]:
     """
     mappings = {}
     for line_num, _pc_hex, source_info in _iter_sass_instructions(sass_content):
-        entry = {
-            "file": source_info["file"],
-            "line": source_info["line"],
-            "column": source_info["column"],
-            "sass_line": line_num,
-        }
-        if source_info.get("is_callsite"):
-            entry["is_callsite"] = True
-            entry["inlined_at_file"] = source_info["inlined_at_file"]
-            entry["inlined_at_line"] = source_info["inlined_at_line"]
-        mappings[str(line_num)] = entry
+        mappings[str(line_num)] = SourceLocation(
+            file=source_info["file"],
+            line=source_info["line"],
+            column=source_info["column"],
+            ir_type="sass",
+            ir_line=line_num,
+            is_callsite=bool(source_info.get("is_callsite")),
+            inlined_at_file=source_info.get("inlined_at_file"),
+            inlined_at_line=source_info.get("inlined_at_line"),
+        ).to_dict()
     return mappings
 
 
@@ -473,12 +530,13 @@ def extract_sass_pc_mappings(sass_content: str) -> Dict[int, Dict[str, Any]]:
         # Converting to int (e.g., 384) makes matching straightforward —
         # consumers just do int(their_hex_string, 16) without worrying
         # about zero-padding or "0x" prefixes.
-        mappings[int(pc_hex, 16)] = {
-            "file": source_info["file"],
-            "line": source_info["line"],
-            "column": source_info["column"],
-            "sass_line": line_num,
-        }
+        mappings[int(pc_hex, 16)] = SourceLocation(
+            file=source_info["file"],
+            line=source_info["line"],
+            column=source_info["column"],
+            ir_type="sass",
+            ir_line=line_num,
+        ).to_dict()
     return mappings
 
 
@@ -594,13 +652,14 @@ def extract_llvm_dbg_mappings(llir_content: str) -> Dict[str, Dict[str, Any]]:
             sub_file = files.get(sub["file"])
             if sub_file is None:
                 continue
-            mappings[str(lineno)] = {
-                "file": sub_file,
-                "line": sub["line"],
-                "column": 0,
-                "llir_line": lineno,
-                "kind": "subprogram",
-            }
+            mappings[str(lineno)] = SourceLocation(
+                file=sub_file,
+                line=sub["line"],
+                column=0,
+                ir_type="llir",
+                ir_line=lineno,
+                kind="subprogram",
+            ).to_dict()
             continue
 
         loc_file = file_of(loc)
@@ -615,26 +674,28 @@ def extract_llvm_dbg_mappings(llir_content: str) -> Dict[str, Dict[str, Any]]:
             )
             continue
 
-        entry = {
-            "file": loc_file,
-            "line": loc["line"],
-            "column": loc["column"],
-            "llir_line": lineno,
-        }
+        entry = SourceLocation(
+            file=loc_file,
+            line=loc["line"],
+            column=loc["column"],
+            ir_type="llir",
+            ir_line=lineno,
+        )
         if loc["inlined_at"]:
             _, root = root_of(loc_id)
-            entry["is_callsite"] = True
-            entry["callsite_callee"] = loc_id
-            # The IMMEDIATE caller, matching extract_loc_definitions, where a
-            # callsite's caller may itself be a callsite so consumers can walk
-            # the chain one frame at a time.  The root is below.
-            entry["callsite_caller"] = loc["inlined_at"]
-            if root is not None:
-                root_file = file_of(root)
-                if root_file is not None:
-                    entry["inlined_at_file"] = root_file
-                    entry["inlined_at_line"] = root["line"]
-        mappings[str(lineno)] = entry
+            root_file = file_of(root) if root is not None else None
+            entry = replace(
+                entry,
+                is_callsite=True,
+                callsite_callee=loc_id,
+                # The IMMEDIATE caller, matching extract_loc_definitions, where
+                # a callsite's caller may itself be a callsite so consumers can
+                # walk the chain one frame at a time.  The root is below.
+                callsite_caller=loc["inlined_at"],
+                inlined_at_file=root_file,
+                inlined_at_line=root["line"] if root_file is not None else None,
+            )
+        mappings[str(lineno)] = entry.to_dict()
 
     logger.debug(f"Mapped {len(mappings)} LLIR lines from debug metadata")
     return mappings
@@ -687,7 +748,7 @@ def extract_ptx_amdgcn_mappings(
         Dictionary mapping PTX line numbers to source location information
     """
     mappings = {}
-    current_mapping = None
+    current_mapping: Optional[SourceLocation] = None
 
     # Mark function scope
     function_start_line = 0
@@ -844,12 +905,13 @@ def extract_ptx_amdgcn_mappings(
                     continue
                 file_path = get_file_path(filename)
                 # Create new mapping
-                current_mapping = {
-                    "file": file_path,
-                    "line": int(py_line),
-                    "column": int(py_col),
-                    f"{ir_type}_line": i,
-                }
+                current_mapping = SourceLocation(
+                    file=file_path,
+                    line=int(py_line),
+                    column=int(py_col),
+                    ir_type=ir_type,
+                    ir_line=i,
+                )
                 inl_path = ptx_files.get(inl_file_idx) if inl_line is not None else None
                 if inl_path:
                     # Inlined: file/line describe the callee, matching the other
@@ -861,11 +923,14 @@ def extract_ptx_amdgcn_mappings(
                     # line without anything having checked the file it came
                     # from. An unresolvable `.file` index means we do not know
                     # the call site, so the entry stays a plain one.
-                    current_mapping["is_callsite"] = True
-                    current_mapping["inlined_at_file"] = inl_path
-                    current_mapping["inlined_at_line"] = int(inl_line)
+                    current_mapping = replace(
+                        current_mapping,
+                        is_callsite=True,
+                        inlined_at_file=inl_path,
+                        inlined_at_line=int(inl_line),
+                    )
                 # Store mapping
-                mappings[str(i)] = current_mapping
+                mappings[str(i)] = current_mapping.to_dict()
             elif current_mapping:
                 # For lines without their own .loc after .loc directive, associate with the nearest .loc mapping
                 # Only process non-empty, non-comment meaningful code lines
@@ -874,21 +939,7 @@ def extract_ptx_amdgcn_mappings(
                     (is_ptx and line_content.startswith("//"))
                     or (is_amdgcn and line_content.startswith(";"))
                 ):
-                    inherited = {
-                        "file": current_mapping["file"],
-                        "line": current_mapping["line"],
-                        "column": current_mapping["column"],
-                        f"{ir_type}_line": i,
-                    }
-                    if current_mapping.get("is_callsite"):
-                        inherited["is_callsite"] = True
-                        inherited["inlined_at_file"] = current_mapping[
-                            "inlined_at_file"
-                        ]
-                        inherited["inlined_at_line"] = current_mapping[
-                            "inlined_at_line"
-                        ]
-                    mappings[str(i)] = inherited
+                    mappings[str(i)] = replace(current_mapping, ir_line=i).to_dict()
         except Exception as e:
             logger.error(f"Error processing line {i}: {e}")
             logger.error(f"Line content: {line}")
@@ -939,34 +990,30 @@ def _parse_generic_loc(
     for ln, loc_id in loc_refs.items():
         if loc_id.startswith("direct:"):
             _, file_path, line, col = loc_id.split(":", 3)
-            mappings[str(ln)] = {
-                "file": file_path,
-                "line": int(line),
-                "column": int(col),
-                f"{ir_type}_line": ln,
-            }
+            mappings[str(ln)] = SourceLocation(
+                file=file_path,
+                line=int(line),
+                column=int(col),
+                ir_type=ir_type,
+                ir_line=ln,
+            ).to_dict()
         elif loc_id in loc_defs:
             info = loc_defs[loc_id]
-            entry = {
-                "file": info["file"],
-                "line": info["line"],
-                "column": info["column"],
-                f"{ir_type}_line": ln,
-            }
-            # Propagate callsite metadata if present
-            if info.get("is_callsite"):
-                entry["is_callsite"] = True
-                entry["callsite_callee"] = info["callsite_callee"]
-                entry["callsite_caller"] = info["callsite_caller"]
-                if "inlined_at_line" in info:
-                    entry["inlined_at_file"] = info["inlined_at_file"]
-                    entry["inlined_at_line"] = info["inlined_at_line"]
-            # Propagate alias metadata if present
-            if "alias_name" in info:
-                entry["alias_name"] = info["alias_name"]
-            if "alias_of" in info:
-                entry["loc_id"] = loc_id
-            mappings[str(ln)] = entry
+            is_callsite = bool(info.get("is_callsite"))
+            mappings[str(ln)] = SourceLocation(
+                file=info["file"],
+                line=info["line"],
+                column=info["column"],
+                ir_type=ir_type,
+                ir_line=ln,
+                is_callsite=is_callsite,
+                callsite_callee=info["callsite_callee"] if is_callsite else None,
+                callsite_caller=info["callsite_caller"] if is_callsite else None,
+                inlined_at_file=info.get("inlined_at_file"),
+                inlined_at_line=info.get("inlined_at_line"),
+                alias_name=info.get("alias_name"),
+                loc_id=loc_id if "alias_of" in info else None,
+            ).to_dict()
 
     # Add separate entries for loc definition lines
     for loc_id, info in loc_defs.items():
@@ -975,18 +1022,16 @@ def _parse_generic_loc(
         def_ln = info["def_line"]
         # Only create mapping if this line doesn't already have one
         if str(def_ln) not in mappings:
-            entry = {
-                "file": info["file"],
-                "line": info["line"],
-                "column": info["column"],
-                f"{ir_type}_line": def_ln,
-                "kind": "loc_def",
-            }
-            if "alias_name" in info:
-                entry["alias_name"] = info["alias_name"]
-            if "alias_of" in info:
-                entry["loc_id"] = loc_id
-            mappings[str(def_ln)] = entry
+            mappings[str(def_ln)] = SourceLocation(
+                file=info["file"],
+                line=info["line"],
+                column=info["column"],
+                ir_type=ir_type,
+                ir_line=def_ln,
+                kind="loc_def",
+                alias_name=info.get("alias_name"),
+                loc_id=loc_id if "alias_of" in info else None,
+            ).to_dict()
 
     return mappings
 

@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 """Tests for IR parsing functionality."""
 
+import dataclasses
 import unittest
 
 from tests.test_utils import get_sass_test_file
@@ -10,6 +11,7 @@ from tritonparse.parse.ir_parser import (
     extract_ptx_amdgcn_mappings,
     extract_sass_mappings,
     extract_sass_pc_mappings,
+    SourceLocation,
 )
 from tritonparse.parse.mapper import (
     create_bidirectional_mapping,
@@ -873,6 +875,126 @@ define void @k() {
     def test_empty_and_non_llvm_input(self):
         self.assertEqual(extract_llvm_dbg_mappings(""), {})
         self.assertEqual(extract_llvm_dbg_mappings("module { %0 = tt.load }"), {})
+
+
+class TestSourceLocation(unittest.TestCase):
+    """SourceLocation.to_dict() must keep the JSON layout the website reads."""
+
+    def test_minimal_entry(self):
+        d = SourceLocation(
+            file="/k.py", line=10, column=4, ir_type="ptx", ir_line=7
+        ).to_dict()
+        self.assertEqual(d, {"file": "/k.py", "line": 10, "column": 4, "ptx_line": 7})
+        self.assertEqual(list(d), ["file", "line", "column", "ptx_line"])
+
+    def test_ir_line_key_follows_ir_type(self):
+        for ir_type in ("ttir", "ttgir", "llir", "ptx", "amdgcn", "sass"):
+            d = SourceLocation("/k.py", 1, 0, ir_type, 3).to_dict()
+            self.assertEqual(d[f"{ir_type}_line"], 3)
+            self.assertNotIn("ir_line", d)
+            self.assertNotIn("ir_type", d)
+
+    def test_all_fields_key_order(self):
+        d = SourceLocation(
+            file="/lib/standard.py",
+            line=273,
+            column=12,
+            ir_type="ttgir",
+            ir_line=40,
+            kind="loc_def",
+            is_callsite=True,
+            callsite_callee="57",
+            callsite_caller="190",
+            inlined_at_file="/k.py",
+            inlined_at_line=8,
+            alias_name="x",
+            loc_id="220",
+        ).to_dict()
+        self.assertEqual(
+            list(d),
+            [
+                "file",
+                "line",
+                "column",
+                "ttgir_line",
+                "kind",
+                "is_callsite",
+                "callsite_callee",
+                "callsite_caller",
+                "inlined_at_file",
+                "inlined_at_line",
+                "alias_name",
+                "loc_id",
+            ],
+        )
+        self.assertIs(d["is_callsite"], True)
+
+    def test_callsite_without_callee_ids(self):
+        # PTX and SASS know the outermost frame but not #loc ids.
+        d = SourceLocation(
+            "/lib/standard.py",
+            273,
+            12,
+            "ptx",
+            6,
+            is_callsite=True,
+            inlined_at_file="/k.py",
+            inlined_at_line=8,
+        ).to_dict()
+        self.assertNotIn("callsite_callee", d)
+        self.assertNotIn("callsite_caller", d)
+        self.assertEqual((d["inlined_at_file"], d["inlined_at_line"]), ("/k.py", 8))
+
+    def test_inlined_fields_need_is_callsite(self):
+        d = SourceLocation(
+            "/k.py", 1, 0, "sass", 2, inlined_at_file="/k.py", inlined_at_line=5
+        ).to_dict()
+        self.assertNotIn("is_callsite", d)
+        self.assertNotIn("inlined_at_line", d)
+
+    def test_line_zero_is_kept(self):
+        # A 0 is a real value, not "unset".
+        d = SourceLocation(
+            "/k.py",
+            0,
+            0,
+            "ptx",
+            1,
+            is_callsite=True,
+            inlined_at_file="/k.py",
+            inlined_at_line=0,
+        ).to_dict()
+        self.assertEqual((d["line"], d["column"], d["inlined_at_line"]), (0, 0, 0))
+
+    def test_frozen_and_to_dict_returns_fresh_dict(self):
+        loc = SourceLocation("/k.py", 1, 0, "ptx", 2)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            loc.line = 5
+        # mapper.py adds keys to the stored dicts; that must not leak back.
+        first = loc.to_dict()
+        first["ttir_lines"] = [1]
+        self.assertNotIn("ttir_lines", loc.to_dict())
+
+    def test_ptx_continuation_lines_copy_callsite(self):
+        """A line without its own .loc inherits every field but the IR line."""
+        ptx = (
+            "// .globl k                          // -- Begin function k\n"
+            '.file 1 "/work/k.py"\n'
+            '.file 2 "/lib/standard.py"\n'
+            ".visible .entry k()\n"
+            "{\n"
+            "  .loc 2 273 12, function_name $L__i0, inlined_at 1 8 9 // standard.py:273:12\n"
+            "  add.s32 %r1, %r2, 1;\n"
+            "}\n"
+            "                                     // -- End function\n"
+        )
+        m = extract_ptx_amdgcn_mappings(ptx, None, "ptx")
+        self.assertEqual(m["7"]["ptx_line"], 7)
+        self.assertEqual(m["6"]["inlined_at_line"], 8)
+        self.assertEqual(
+            {k: v for k, v in m["7"].items() if k != "ptx_line"},
+            {k: v for k, v in m["6"].items() if k != "ptx_line"},
+        )
 
 
 if __name__ == "__main__":
