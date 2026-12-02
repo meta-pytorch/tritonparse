@@ -54,11 +54,15 @@ class SourceLocation:
             d["kind"] = self.kind
         if self.is_callsite:
             d["is_callsite"] = True
+            # Each field is written on its own, so a half-set pair never
+            # drops a value or writes a null.
             if self.callsite_callee is not None:
                 d["callsite_callee"] = self.callsite_callee
+            if self.callsite_caller is not None:
                 d["callsite_caller"] = self.callsite_caller
-            if self.inlined_at_line is not None:
+            if self.inlined_at_file is not None:
                 d["inlined_at_file"] = self.inlined_at_file
+            if self.inlined_at_line is not None:
                 d["inlined_at_line"] = self.inlined_at_line
         if self.alias_name is not None:
             d["alias_name"] = self.alias_name

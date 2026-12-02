@@ -996,6 +996,169 @@ class TestSourceLocation(unittest.TestCase):
             {k: v for k, v in m["6"].items() if k != "ptx_line"},
         )
 
+    def test_half_set_pairs_write_only_what_is_set(self):
+        # Paired fields are written independently: no dropped value, no null.
+        d = SourceLocation(
+            "/k.py", 1, 0, "ttir", 2, is_callsite=True, callsite_caller="7"
+        ).to_dict()
+        self.assertEqual(d["callsite_caller"], "7")
+        self.assertNotIn("callsite_callee", d)
+        d = SourceLocation(
+            "/k.py", 1, 0, "ttir", 2, is_callsite=True, inlined_at_line=5
+        ).to_dict()
+        self.assertEqual(d["inlined_at_line"], 5)
+        self.assertNotIn("inlined_at_file", d)
+        self.assertNotIn(None, d.values())
+
+
+class TestExtractorGoldenEntries(unittest.TestCase):
+    """Whole entries, key order included, for every extractor that builds a
+    SourceLocation. The expected values are the output of the dict-based code
+    before SourceLocation, so a later change to to_dict() that alters the JSON
+    layout fails here."""
+
+    def assertEntries(self, mappings, expected):
+        for key, entry in expected.items():
+            self.assertEqual(mappings[key], entry, key)
+            self.assertEqual(list(mappings[key]), list(entry), key)
+
+    def test_sass(self):
+        sass = (
+            "Function:kernel\n"
+            '\t//## File "/lib/standard.py", line 43 inlined at "/work/k.py", line 288\n'
+            '\t//## File "/work/k.py", line 288\n'
+            "        /*0000*/                   MOV R1, c[0x0][0x28] ;\n"
+            '\t//## File "/work/k.py", line 12\n'
+            "        /*0010*/                   S2R R0, SR_TID.X ;\n"
+        )
+        inlined = {
+            "file": "/lib/standard.py",
+            "line": 43,
+            "column": 0,
+            "sass_line": 4,
+            "is_callsite": True,
+            "inlined_at_file": "/work/k.py",
+            "inlined_at_line": 288,
+        }
+        plain = {"file": "/work/k.py", "line": 12, "column": 0, "sass_line": 6}
+        self.assertEntries(extract_sass_mappings(sass), {"4": inlined, "6": plain})
+        # The PC-keyed variant does not record the call site.
+        self.assertEntries(
+            extract_sass_pc_mappings(sass),
+            {
+                0x0: {
+                    "file": "/lib/standard.py",
+                    "line": 43,
+                    "column": 0,
+                    "sass_line": 4,
+                },
+                0x10: plain,
+            },
+        )
+
+    def test_llir(self):
+        m = extract_llvm_dbg_mappings(TestLLVMDebugMappings.LLIR)
+        self.assertEntries(
+            m,
+            {
+                "1": {
+                    "file": "/work/kernel.py",
+                    "line": 207,
+                    "column": 0,
+                    "llir_line": 1,
+                    "kind": "subprogram",
+                },
+                "2": {
+                    "file": "/work/kernel.py",
+                    "line": 208,
+                    "column": 12,
+                    "llir_line": 2,
+                },
+                "4": {
+                    "file": "/lib/triton/language/standard.py",
+                    "line": 273,
+                    "column": 12,
+                    "llir_line": 4,
+                    "is_callsite": True,
+                    "callsite_callee": "19",
+                    "callsite_caller": "14",
+                    "inlined_at_file": "/work/kernel.py",
+                    "inlined_at_line": 210,
+                },
+            },
+        )
+
+    def test_amdgcn(self):
+        m = extract_ptx_amdgcn_mappings(TestAmdgcnLocEdgeCases.AMDGCN, None, "amdgcn")
+        loc = {"file": "abcd.py", "line": 32, "column": 30}
+        self.assertEntries(
+            m, {"3": {**loc, "amdgcn_line": 3}, "4": {**loc, "amdgcn_line": 4}}
+        )
+
+    def test_generic_loc(self):
+        ttir = """\
+module {
+  %0 = tt.get_program_id x : i32 loc("/tmp/test.py":3:7)
+  %1 = tt.load %ptr loc(#loc220)
+  %2 = arith.constant 0 : i32 loc(#loc16)
+}
+#loc = loc("/tmp/test.py":1:0)
+#loc2 = loc("/tmp/test.py":20:28)
+#loc7 = loc("/tmp/test.py":1091:8)
+#loc57 = loc("/tmp/standard.py":421:16)
+#loc58 = loc("/tmp/standard.py":853:16)
+#loc16 = loc("pid"(#loc2))
+#loc190 = loc(callsite(#loc58 at #loc7))
+#loc220 = loc(callsite(#loc57 at #loc190))
+"""
+        m = generate_source_mappings(ttir, "ttir")
+        self.assertEntries(
+            m,
+            {
+                # direct `loc("file":line:col)`
+                "2": {"file": "/tmp/test.py", "line": 3, "column": 7, "ttir_line": 2},
+                # callsite reference
+                "3": {
+                    "file": "/tmp/standard.py",
+                    "line": 421,
+                    "column": 16,
+                    "ttir_line": 3,
+                    "is_callsite": True,
+                    "callsite_callee": "57",
+                    "callsite_caller": "190",
+                    "inlined_at_file": "/tmp/test.py",
+                    "inlined_at_line": 1091,
+                },
+                # named alias reference
+                "4": {
+                    "file": "/tmp/test.py",
+                    "line": 20,
+                    "column": 28,
+                    "ttir_line": 4,
+                    "alias_name": "pid",
+                    "loc_id": "16",
+                },
+                # alias definition line
+                "11": {
+                    "file": "/tmp/test.py",
+                    "line": 20,
+                    "column": 28,
+                    "ttir_line": 11,
+                    "kind": "loc_def",
+                    "alias_name": "pid",
+                    "loc_id": "16",
+                },
+                # callsite definition line
+                "12": {
+                    "file": "/tmp/standard.py",
+                    "line": 853,
+                    "column": 16,
+                    "ttir_line": 12,
+                    "kind": "loc_def",
+                },
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
