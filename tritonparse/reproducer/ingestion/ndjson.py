@@ -1,7 +1,7 @@
 #  Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from tritonparse.reproducer.utils import dedent_kernel_source
@@ -20,6 +20,7 @@ class KernelInfo:
     source_code: str
     call_stack: List[Dict[str, Any]]
     is_nested: bool = False
+    used_globals: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -151,12 +152,16 @@ def get_kernel_info(comp_event: Dict[str, Any]) -> KernelInfo:
             "Could not resolve kernel file path or function name from compilation event."
             " The import-based strategy cannot proceed."
         )
+    metadata = payload.get("metadata") or {}
+    raw_used_globals = metadata.get("used_globals")
+    used_globals = raw_used_globals if isinstance(raw_used_globals, dict) else {}
     return KernelInfo(
         file_path=file_path,
         function_name=func_name,
         source_code=code,
         call_stack=comp_event.get("stack", []),
         is_nested=is_nested,
+        used_globals=used_globals,
     )
 
 

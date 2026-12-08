@@ -1241,14 +1241,113 @@ def _extract_file_content_legacy(
             )
 
 
+def _encode_used_global(val: Any, constexpr_cls: type) -> Optional[Dict[str, Any]]:
+    """Encode a captured global value into a JSON-safe scalar record."""
+    is_constexpr = isinstance(val, constexpr_cls)
+    while isinstance(val, constexpr_cls):
+        val = val.value
+
+    if val is None:
+        return {"value": None, "is_constexpr": is_constexpr}
+    if isinstance(val, bool):
+        return {"value": bool(val), "is_constexpr": is_constexpr}
+    if isinstance(val, int):
+        return {"value": int(val), "is_constexpr": is_constexpr}
+    if isinstance(val, float):
+        fval = float(val)
+        if not math.isfinite(fval):
+            return {
+                "value": "inf" if fval > 0 else "-inf" if fval < 0 else "nan",
+                "type": "float",
+                "is_constexpr": is_constexpr,
+            }
+        return {"value": fval, "is_constexpr": is_constexpr}
+    if isinstance(val, str):
+        return {"value": str(val), "is_constexpr": is_constexpr}
+    return None
+
+
+def _extract_used_globals(src_fn: Any) -> Dict[str, Any]:
+    """Capture module-level scalar globals from ``JITFunction.used_global_vals``.
+
+    Returns an empty dict when ``used_global_vals`` is absent, ``None`` (e.g.
+    cleared by Inductor's ``prepare_for_pickle``), empty, or disabled via
+    JustKnob. When helper functions from different modules reference the same
+    global name with conflicting values, logs a warning and prefers the entry
+    kernel's own ``__globals__`` dict.
+    """
+    used_global_vals = getattr(src_fn, "used_global_vals", None)
+    if not isinstance(used_global_vals, Mapping) or not used_global_vals:
+        return {}
+
+    import torch
+
+    if (
+        hasattr(torch, "_utils_internal")
+        and hasattr(torch._utils_internal, "justknobs_check")
+        and not torch._utils_internal.justknobs_check(
+            "pytorch/tritonparse/used_globals:enable_used_globals_capture"
+        )
+    ):
+        return {}
+
+    from triton.language.core import constexpr
+
+    fn_globals = getattr(src_fn, "__globals__", None)
+    used_globals: Dict[str, Dict[str, Any]] = {}
+    from_kernel_globals: set[str] = set()
+    for key, entry in used_global_vals.items():
+        if not (
+            isinstance(key, tuple)
+            and len(key) == 2
+            and isinstance(entry, tuple)
+            and len(entry) == 2
+        ):
+            continue
+        name, _ = key
+        val, var_dict = entry
+        if not isinstance(name, str):
+            continue
+        encoded = _encode_used_global(val, constexpr)
+        if encoded is None:
+            continue
+        is_kernel_global = fn_globals is not None and var_dict is fn_globals
+        if name in used_globals:
+            prev = used_globals[name]
+            same_value = (
+                type(prev["value"]) is type(encoded["value"])
+                and prev["value"] == encoded["value"]
+                and prev.get("type") == encoded.get("type")
+            )
+            if not same_value:
+                keep_new = is_kernel_global
+                log.warning(
+                    "Kernel %s references global '%s' with conflicting values across "
+                    "modules (%r vs %r); keeping %r",
+                    getattr(src_fn, "__name__", "<unknown>"),
+                    name,
+                    prev["value"],
+                    encoded["value"],
+                    encoded["value"] if keep_new else prev["value"],
+                )
+                if keep_new:
+                    used_globals[name] = encoded
+                    from_kernel_globals.add(name)
+            elif is_kernel_global and name not in from_kernel_globals:
+                used_globals[name] = encoded
+                from_kernel_globals.add(name)
+            continue
+        used_globals[name] = encoded
+        if is_kernel_global:
+            from_kernel_globals.add(name)
+    return used_globals
+
+
 def extract_metadata_from_src(trace_data, src):
     from triton._C.libtriton import get_cache_invalidating_env_vars
 
     env_vars = get_cache_invalidating_env_vars()
-    # extra_options = src.parse_options()
-    # options = backend.parse_options(dict(options or dict(), **extra_options))
 
-    # trace_data["extra_options"] = extra_options
     trace_data["metadata"].update(
         {
             "env": env_vars,
@@ -1257,6 +1356,10 @@ def extract_metadata_from_src(trace_data, src):
             "src_constants": src.constants if hasattr(src, "constants") else {},
         }
     )
+
+    used_globals = _extract_used_globals(getattr(src, "fn", None))
+    if used_globals:
+        trace_data["metadata"]["used_globals"] = used_globals
 
 
 def _extract_compilation_input_metadata(

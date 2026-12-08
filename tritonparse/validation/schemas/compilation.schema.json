@@ -150,6 +150,25 @@
               "type": "object",
               "description": "Per-phase compilation timing information. Values may be numbers (nanoseconds) or lists of per-stage timings.",
               "additionalProperties": true
+            },
+            "used_globals": {
+              "type": "object",
+              "description": "Module-level scalar constants referenced by the kernel, captured from JITFunction.used_global_vals. Each entry is an encoded scalar object ('value', 'is_constexpr', optional 'type' for non-finite floats) or a bare scalar in legacy traces.",
+              "additionalProperties": {
+                "type": ["object", "boolean", "integer", "number", "string", "null"],
+                "properties": {
+                  "value": {
+                    "type": ["boolean", "integer", "number", "string", "null"]
+                  },
+                  "is_constexpr": {
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["float"]
+                  }
+                }
+              }
             }
           }
         },

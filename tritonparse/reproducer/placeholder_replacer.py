@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import keyword
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol
@@ -328,8 +330,6 @@ class DefaultPlaceholderReplacer(PlaceholderReplacer):
     ) -> str:
         if dep_result is None:
             return source_code
-        if dep_result.import_statements:
-            source_code = "\n".join(dep_result.import_statements) + "\n\n" + source_code
         dependent_parts = list(dep_result.functions.values())
         dependent_parts.extend(dep_result.alias_bindings)
         if dependent_parts:
@@ -347,9 +347,6 @@ class DefaultPlaceholderReplacer(PlaceholderReplacer):
     ) -> None:
         if dep_result is None:
             return
-        if dep_result.import_statements:
-            import_lines.extend(dep_result.import_statements)
-            import_lines.append("")
         dependent_parts = list(dep_result.functions.values())
         dependent_parts.extend(dep_result.alias_bindings)
         if dependent_parts:
@@ -376,6 +373,9 @@ class DefaultPlaceholderReplacer(PlaceholderReplacer):
         extra_imports = _detect_extra_imports(source_code)
         if extra_imports:
             import_lines.extend(extra_imports + [""])
+        used_global_lines = _render_used_globals(
+            context_bundle.kernel_info.used_globals
+        )
         if self.preserve_autotune:
             import_lines.extend(
                 [
@@ -383,9 +383,22 @@ class DefaultPlaceholderReplacer(PlaceholderReplacer):
                     "",
                 ]
             )
+            if dep_result and dep_result.import_statements:
+                import_lines.extend(dep_result.import_statements)
+                import_lines.append("")
+            if used_global_lines:
+                if import_lines and import_lines[-1] != "":
+                    import_lines.append("")
+                import_lines.extend(used_global_lines)
             self._append_preserved_autotune_dependencies(import_lines, dep_result)
         else:
             import_lines.extend(get_function_source(_disable_triton_autotune))
+            if dep_result and dep_result.import_statements:
+                import_lines.extend(["", *dep_result.import_statements, ""])
+            if used_global_lines:
+                if import_lines and import_lines[-1] != "":
+                    import_lines.append("")
+                import_lines.extend(used_global_lines)
 
         embedded_code = "\n".join(import_lines) + "\n" + source_code
         return (
@@ -811,6 +824,71 @@ To regenerate this reproducer:
         pytorch_module = kwargs.get("pytorch_module")
         sync_call = f"torch.{pytorch_module}.synchronize()"
         return code.replace(self.SYNC_CALL_PLACEHOLDER, sync_call)
+
+
+def _format_global_value_literal(
+    value: Any, type_hint: Optional[str] = None
+) -> Optional[str]:
+    """Format a captured kernel-global value as a Python literal.
+
+    Returns None for values that cannot be represented. Non-finite floats
+    become `float(...)` calls: their `repr` (`inf`, `nan`) names nothing in
+    the generated reproducer. Scalar subclasses (e.g. IntEnum, StrEnum,
+    np.float64) are normalized to plain Python builtins before formatting.
+    """
+    if type_hint == "float" and isinstance(value, str):
+        return f"float({value!r})" if value in ("inf", "-inf", "nan") else None
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return repr(bool(value))
+    if isinstance(value, int):
+        return repr(int(value))
+    if isinstance(value, float):
+        fval = float(value)
+        if math.isnan(fval):
+            return "float('nan')"
+        if math.isinf(fval):
+            return "float('inf')" if fval > 0 else "float('-inf')"
+        return repr(fval)
+    if isinstance(value, str):
+        return repr(str(value))
+    return None
+
+
+def _used_global_assignment(name: str, raw: Any) -> Optional[str]:
+    """Render one captured kernel global as a `tl.constexpr` assignment.
+
+    Returns None when the name is not a valid Python identifier or the
+    captured value cannot be represented. All captured globals (both
+    originally `tl.constexpr` and plain scalars, as well as legacy bare
+    values) are wrapped in `tl.constexpr(...)` so the standalone reproducer
+    compiles even when `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` is disabled
+    (e.g. OSS Triton).
+    """
+    if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+        return None
+    if isinstance(raw, dict) and "value" in raw:
+        literal = _format_global_value_literal(raw["value"], raw.get("type"))
+    else:
+        literal = _format_global_value_literal(raw)
+    if literal is None:
+        return None
+    return f"{name} = tl.constexpr({literal})"
+
+
+def _render_used_globals(used_globals: Optional[Dict[str, Any]]) -> list[str]:
+    """Render module-level constant assignments for captured kernel globals."""
+    if not used_globals:
+        return []
+    assignments: list[str] = []
+    for var_name in sorted(used_globals):
+        assignment = _used_global_assignment(var_name, used_globals[var_name])
+        if assignment is not None:
+            assignments.append(assignment)
+    if not assignments:
+        return []
+    return ["# Module-level constants used by the kernel", *assignments, ""]
 
 
 @dataclass
