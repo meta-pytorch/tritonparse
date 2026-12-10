@@ -226,6 +226,38 @@ class VirtualTargetTest(unittest.TestCase):
         with self.assertRaisesRegex(UnsupportedCaptureError, "launch_enter_hook"):
             _check_runtime(triton_stub, make_knobs(legacy), jit_stub, CompiledKernel)
 
+    def test_check_runtime_accepts_supported_triton_versions(self) -> None:
+        class CompiledKernel:
+            def _init_handles(self):
+                pass
+
+        runtime = SimpleNamespace(
+            interpret=False,
+            override_arch=None,
+            add_stages_inspection_hook=None,
+        )
+        knobs = SimpleNamespace(
+            runtime=runtime, compilation=SimpleNamespace(override=None)
+        )
+        jit_stub = SimpleNamespace(_triton_jit_function_registry={})
+        for version in ("3.9.0+fb", "3.10.0+fb"):
+            with self.subTest(version=version):
+                _check_runtime(
+                    SimpleNamespace(__version__=version),
+                    knobs,
+                    jit_stub,
+                    CompiledKernel,
+                )
+        for version in ("3.8.0+fb", "3.1.0", "3.11.0"):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(UnsupportedCaptureError, "requires Triton"):
+                    _check_runtime(
+                        SimpleNamespace(__version__=version),
+                        knobs,
+                        jit_stub,
+                        CompiledKernel,
+                    )
+
     def test_install_rejects_a_second_target_before_touching_gpu(self) -> None:
         with patch.object(virtual_target, "_installed", True):
             with self.assertRaisesRegex(UnsupportedCaptureError, "new process"):

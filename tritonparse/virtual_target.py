@@ -15,6 +15,10 @@ from .target_profiles import TargetProfile
 
 
 _installed = False
+# Triton releases whose private runtime contract this module has been checked
+# against. 3.10 is the fbsource beta channel after D137447936, which only
+# changed the version string.
+_SUPPORTED_TRITON_VERSION_PREFIXES = ("3.9.", "3.10.")
 
 
 class UnsupportedCaptureError(RuntimeError):
@@ -121,9 +125,9 @@ def _install_grid_patch(jit_function: Any) -> None:
 
 
 def _check_runtime(triton: Any, knobs: Any, jit: Any, compiled_kernel: Any) -> None:
-    if not triton.__version__.startswith("3.9."):
+    if not triton.__version__.startswith(_SUPPORTED_TRITON_VERSION_PREFIXES):
         raise UnsupportedCaptureError(
-            "Virtual-target capture currently requires Triton 3.9"
+            "Virtual-target capture currently requires Triton 3.9 or 3.10"
         )
     if tuple(inspect.signature(compiled_kernel._init_handles).parameters) != ("self",):
         raise UnsupportedCaptureError(

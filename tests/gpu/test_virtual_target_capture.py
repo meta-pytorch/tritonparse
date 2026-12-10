@@ -2,7 +2,7 @@
 
 """Real cross-target codegen with host allocations, never target execution.
 
-Requires Triton beta (3.9), an NVIDIA host GPU, and both compiler backends.
+Requires Triton beta (3.9 or 3.10), an NVIDIA host GPU, and both compiler backends.
 Every capture/reference runs in a fresh spawn process: install has no undo.
 The sentinel checks prove non-execution, not numerical correctness.
 """
