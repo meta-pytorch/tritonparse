@@ -15,6 +15,15 @@ if [ -z "$CUDA_HOME" ]; then
   exit 1
 fi
 
+# The prebuilt archive only contains x86-64 objects. On another architecture
+# (for example aarch64) it would leave libraries in CUDA_HOME that cannot be
+# linked, so skip; PyTorch builds without MAGMA when it does not find it.
+targetarch=${TARGETARCH:-$(uname -m)}
+if [ "${targetarch}" != 'amd64' ] && [ "${targetarch}" != 'x86_64' ]; then
+  echo "No prebuilt MAGMA archive for ${targetarch}, skipping"
+  exit 0
+fi
+
 # Skip installation if MAGMA is already installed
 if [ -d "$CUDA_HOME/magma/lib" ] && [ -d "$CUDA_HOME/magma/include" ]; then
   echo "MAGMA already installed at $CUDA_HOME/magma, skipping"

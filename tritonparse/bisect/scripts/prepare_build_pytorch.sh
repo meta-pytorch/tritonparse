@@ -50,10 +50,18 @@ cd "$PYTORCH_SRC_DIR"
 $PIP install --group dev
 
 # Step 2: Install MKL
-echo "Installing mkl-static and mkl-include..."
-$PIP install mkl-static mkl-include
+# mkl-static and mkl-include are only published for x86_64 (and Windows), so
+# pip cannot resolve them on other architectures such as aarch64.
+targetarch=${TARGETARCH:-$(uname -m)}
+if [ "${targetarch}" = 'amd64' ] || [ "${targetarch}" = 'x86_64' ]; then
+  echo "Installing mkl-static and mkl-include..."
+  $PIP install mkl-static mkl-include
+else
+  echo "Skipping mkl-static and mkl-include: no wheels for ${targetarch}."
+  echo "PyTorch falls back to Eigen unless BLAS selects another library (for example BLAS=OpenBLAS)."
+fi
 
-# Step 3: Install MAGMA
+# Step 3: Install MAGMA (install_magma.sh skips architectures it has no archive for)
 echo "Installing MAGMA..."
 bash "${SCRIPT_DIR}/install_magma.sh" "$CUDA_VERSION"
 
