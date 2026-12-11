@@ -19,6 +19,7 @@ Usage:
         --test-script ~/test.py
 """
 
+import platform
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -179,10 +180,15 @@ class EnvironmentManager:
             ["conda", "--version"],
         )
         if not result.success:
+            # The installer has to match the machine: the x86_64 one does not
+            # work on an aarch64 server.
+            machine = platform.machine().lower()
+            arch = "aarch64" if machine in ("aarch64", "arm64") else "x86_64"
+            installer = f"Miniconda3-latest-Linux-{arch}.sh"
             raise RuntimeError(
                 "conda not found. Please install miniconda:\n"
-                "  wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh\n"
-                "  bash Miniconda3-latest-Linux-x86_64.sh"
+                f"  wget https://repo.anaconda.com/miniconda/{installer}\n"
+                f"  bash {installer}"
             )
 
         # Check if environment exists
