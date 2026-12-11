@@ -21,11 +21,12 @@ Usage:
     compression = detect_compression("trace.ndjson.zst")  # Returns "zstd"
 """
 
+import codecs
 import gzip
 import io
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, TextIO, Union
+from typing import BinaryIO, Iterator, TextIO, Tuple, Union
 
 import zstandard as zstd
 from tritonparse.tp_logger import logger
@@ -35,6 +36,26 @@ from tritonparse.tp_logger import logger
 GZIP_MAGIC = b"\x1f\x8b"
 # zstd: 0xFD2FB528 (little-endian), appears as 28 B5 2F FD in file
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+# Name of the decode error handler used for trace text, see below.
+_TRUNCATED_UTF8_ERRORS = "tritonparse_truncated_utf8"
+
+
+def _skip_truncated_utf8_tail(exc: UnicodeError) -> Tuple[str, int]:
+    """Drop a multi-byte character that the input ends in the middle of.
+
+    A trace whose writer was killed mid-record, or that is read while the job
+    is still writing, can end inside a multi-byte UTF-8 character. The decoder
+    reports "unexpected end of data" only when the stream ends inside a
+    character, so only that incomplete tail is skipped, and the lines before
+    it can still be read. Any other undecodable byte still raises.
+    """
+    if isinstance(exc, UnicodeDecodeError) and exc.reason == "unexpected end of data":
+        return "", exc.end
+    raise exc
+
+
+codecs.register_error(_TRUNCATED_UTF8_ERRORS, _skip_truncated_utf8_tail)
 
 
 def detect_compression(filepath: Union[str, Path]) -> str:
@@ -272,6 +293,10 @@ def open_compressed_file(filepath: Union[str, Path]) -> Iterator[TextIO]:
     This context manager transparently handles gzip, zstd, and plain text files.
     Compression format is detected using magic numbers, not file extensions.
 
+    A trace that was cut off inside a multi-byte UTF-8 character ends at the
+    last complete character instead of raising ``UnicodeDecodeError``. Other
+    invalid UTF-8 still raises.
+
     Args:
         filepath: Path to the file to open
 
@@ -297,16 +322,20 @@ def open_compressed_file(filepath: Union[str, Path]) -> Iterator[TextIO]:
         # GzipFile handles gzip member concatenation automatically
         with gzip.GzipFile(filepath, "rb") as gzip_file:
             reader = _TruncatedGzipTailReader(gzip_file, filepath)
-            with io.TextIOWrapper(reader, encoding="utf-8") as f:
+            with io.TextIOWrapper(
+                reader, encoding="utf-8", errors=_TRUNCATED_UTF8_ERRORS
+            ) as f:
                 yield f
     elif compression == "zstd":
         with open(filepath, "rb") as binary_file:
             reader = _ZstdFramesReader(binary_file, filepath)
-            with io.TextIOWrapper(reader, encoding="utf-8") as text_stream:
+            with io.TextIOWrapper(
+                reader, encoding="utf-8", errors=_TRUNCATED_UTF8_ERRORS
+            ) as text_stream:
                 yield text_stream
     else:
         # Plain text file
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8", errors=_TRUNCATED_UTF8_ERRORS) as f:
             yield f
 
 
