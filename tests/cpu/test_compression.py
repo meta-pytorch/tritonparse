@@ -22,6 +22,7 @@ from tritonparse.tools.compression import (
     is_zstd_file,
     iter_lines,
     open_compressed_file,
+    ZSTD_MAGIC,
 )
 
 
@@ -397,6 +398,87 @@ class OpenCompressedFileTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             with open_compressed_file("/nonexistent/file"):
                 pass
+
+
+class TruncatedMidCharacterTest(unittest.TestCase):
+    """A trace cut inside a multi-byte UTF-8 character keeps its complete lines.
+
+    A writer killed mid-record, or a read while the job is still writing, can
+    leave a trace that ends in the middle of a character. "→" is three bytes
+    in UTF-8, so keeping two of them leaves a character the decoder cannot
+    finish. The incomplete character is dropped and the rest of the cut-off
+    line comes through, as for any other truncated tail.
+    """
+
+    COMPLETE = ['{"line": 0, "text": "é"}\n', '{"line": 1}\n']
+    RECORD = '{"line": 2, "text": "→"}\n'.encode("utf-8")
+    CUT = RECORD.index("→".encode("utf-8")) + 2
+    TAIL = '{"line": 2, "text": "'
+
+    @staticmethod
+    def _read(data):
+        with tempfile.NamedTemporaryFile(suffix=".bin.ndjson", delete=False) as f:
+            path = f.name
+        try:
+            Path(path).write_bytes(data)
+            with open_compressed_file(path) as fh:
+                return list(fh)
+        finally:
+            Path(path).unlink()
+
+    def test_plain_text(self):
+        data = "".join(self.COMPLETE).encode("utf-8") + self.RECORD[: self.CUT]
+        self.assertEqual(self._read(data), self.COMPLETE + [self.TAIL])
+
+    def test_gzip(self):
+        # Level 0 stores the data as is, so the member can be cut exactly
+        # after the second byte of the arrow and gzip still decodes up to there.
+        member = gzip.compress(self.RECORD, compresslevel=0)
+        data = b"".join(gzip.compress(r.encode("utf-8")) for r in self.COMPLETE)
+        data += member[: member.index(self.RECORD) + self.CUT]
+        with self.assertLogs("tritonparse", level="WARNING") as logs:
+            lines = self._read(data)
+        self.assertEqual(lines, self.COMPLETE + [self.TAIL])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("truncated gzip record", logs.output[0])
+
+    def test_zstd(self):
+        # zstd returns a block once it is complete, so a frame of stored
+        # (uncompressed) blocks ends exactly where the first block ends.
+        def block(chunk, last):
+            return ((len(chunk) << 3) | last).to_bytes(3, "little") + chunk
+
+        head = ZSTD_MAGIC + b"\x00\x00"  # no flags, 1 KiB window
+        first, rest = self.RECORD[: self.CUT], self.RECORD[self.CUT :]
+        frame = head + block(first, False) + block(rest, True)
+        self.assertEqual(
+            zstd.ZstdDecompressor().decompressobj().decompress(frame), self.RECORD
+        )
+        cctx = zstd.ZstdCompressor()
+        data = b"".join(cctx.compress(r.encode("utf-8")) for r in self.COMPLETE)
+        data += head + block(first, False)
+        with self.assertLogs("tritonparse", level="WARNING") as logs:
+            lines = self._read(data)
+        self.assertEqual(lines, self.COMPLETE + [self.TAIL])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("truncated zstd record", logs.output[0])
+
+    def test_complete_character_is_kept(self):
+        data = "".join(self.COMPLETE).encode("utf-8") + self.RECORD
+        self.assertEqual(
+            self._read(data), self.COMPLETE + [self.RECORD.decode("utf-8")]
+        )
+
+    def test_other_invalid_utf8_still_raises(self):
+        """Only an incomplete character at the very end is tolerated."""
+        for data in (
+            b'{"line": 0}\n\xff\n',  # invalid start byte
+            b'{"line": 0}\n\xff',  # invalid start byte at the very end
+            b'{"text": "\xe2\x86"}\n{"line": 1}\n',  # cut character mid-file
+        ):
+            with self.subTest(data=data):
+                with self.assertRaises(UnicodeDecodeError):
+                    self._read(data)
 
 
 class IterLinesTest(unittest.TestCase):
