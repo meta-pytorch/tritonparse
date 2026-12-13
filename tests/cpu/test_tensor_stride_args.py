@@ -12,6 +12,8 @@ reproducer scripts embed their own copy of the helpers (see
 
 import hashlib
 import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
@@ -133,6 +135,37 @@ class CaptureRoundTripTest(unittest.TestCase):
         rebuilt = self._rebuild_from_capture(torch.randn(2, 3).t())
         self.assertEqual(list(rebuilt.shape), [3, 2])
         self.assertEqual(list(rebuilt.stride()), [1, 3])
+
+
+class GeneratedScriptWithoutTritonparseTest(unittest.TestCase):
+    """Reproducer scripts are run where tritonparse is not installed."""
+
+    def test_tensor_args_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            blob_path = _save_blob(torch.arange(8.0), directory)
+            args = {
+                "RANDOM": _tensor_arg([4, 8], [8, 1], 0),
+                "SAVED": _tensor_arg([8], [1], 0, blob_path=blob_path),
+            }
+            for embed_context in (False, True):
+                script = "\n".join(
+                    [
+                        "import sys",
+                        "sys.modules['tritonparse'] = None",
+                        extract_utility_functions(embed_context=embed_context),
+                        f"_, args = create_args_from_json({{'extracted_args': {args!r}}})",
+                        "assert args['RANDOM'].shape == (4, 8)",
+                        "assert torch.equal(args['SAVED'], torch.arange(8.0))",
+                    ]
+                )
+                with self.subTest(embed_context=embed_context):
+                    result = subprocess.run(
+                        [sys.executable, "-c", script],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
