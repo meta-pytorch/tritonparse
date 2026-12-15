@@ -55,6 +55,12 @@ Optional Environment Variables (with defaults):
   TRITON_BISECT_COMPILER  Compiler toolchain for the LLVM and Triton builds:
                           clang (default, links with lld) or gcc
                           Use gcc if conda clang rejects older LLVM code
+  LLVM_CACHE_DIR   Directory of prebuilt LLVM installs (default: unset, always build).
+                   For each commit, an install named llvm-<first 12 hex of the
+                   commit>* is used instead of building LLVM: either a directory
+                   or a .tar.zst archive whose single top-level directory is the
+                   install (bin/, include/, lib/cmake/mlir). Use installs built
+                   with the same TRITON_BISECT_COMPILER and LLVM options.
 
 Example:
   # Minimal usage
@@ -96,6 +102,7 @@ LOG_DIR=${LOG_DIR:-./bisect_logs}
 CONDA_DIR=${CONDA_DIR:-$HOME/miniconda3}
 PER_COMMIT_LOG=${PER_COMMIT_LOG:-1}  # Set to 0 to disable per-commit log files
 TRITON_BISECT_COMPILER=${TRITON_BISECT_COMPILER:-clang}
+LLVM_CACHE_DIR=${LLVM_CACHE_DIR:-""}
 
 # Derive CC/CXX/LLD from compiler choice
 if [ "$TRITON_BISECT_COMPILER" = "gcc" ]; then
@@ -232,12 +239,44 @@ if [ -d "$LLVM_BUILD_DIR" ]; then
   rm -rf "$LLVM_BUILD_DIR"
 fi
 
+# Look up a prebuilt LLVM install for this commit in LLVM_CACHE_DIR
+LLVM_SOURCE="build"
+if [ -n "$LLVM_CACHE_DIR" ]; then
+  CACHE_MATCH=$(compgen -G "$LLVM_CACHE_DIR/llvm-${LLVM_COMMIT:0:12}*" | head -1)
+  CACHE_INSTALL=""
+  if [ -d "$CACHE_MATCH" ]; then
+    CACHE_INSTALL="$CACHE_MATCH"
+  elif [[ "$CACHE_MATCH" == *.tar.zst ]]; then
+    CACHE_INSTALL="$TRITON_DIR/.llvm-project/cache/${LLVM_COMMIT:0:12}"
+    if [ ! -d "$CACHE_INSTALL/lib/cmake/mlir" ]; then
+      echo "Extracting cached LLVM: $CACHE_MATCH" | log_output
+      rm -rf "$CACHE_INSTALL"
+      mkdir -p "$CACHE_INSTALL"
+      if ! zstd -dc "$CACHE_MATCH" | tar -xf - --strip-components=1 -C "$CACHE_INSTALL"; then
+        echo "Failed to extract $CACHE_MATCH - building LLVM instead" | log_output
+        rm -rf "$CACHE_INSTALL"
+        CACHE_INSTALL=""
+      fi
+    fi
+  fi
+  if [ -n "$CACHE_INSTALL" ] && [ -d "$CACHE_INSTALL/lib/cmake/mlir" ]; then
+    LLVM_BUILD_DIR="$CACHE_INSTALL"
+    LLVM_SOURCE="cache ($CACHE_MATCH)"
+  else
+    echo "No usable cached LLVM for $SHORT_LLVM in $LLVM_CACHE_DIR - building" | log_output
+  fi
+fi
+
 # ============================================================
 # Build Phase 1: Build LLVM
 # ============================================================
 echo "" | log_output
-echo "=== Phase 1: Building LLVM $SHORT_LLVM ===" | log_output
 LLVM_BUILD_START=$(date +%s)
+if [ "$LLVM_SOURCE" != "build" ]; then
+  echo "=== Phase 1: Using cached LLVM $SHORT_LLVM: $LLVM_BUILD_DIR ===" | log_output
+  LLVM_BUILD_CODE=0
+else
+echo "=== Phase 1: Building LLVM $SHORT_LLVM ===" | log_output
 
 # NOTE: These cmake args are forwarded to cmake via build-llvm-project.sh's
 # $@ passthrough, which replaces its defaults entirely, so the build dir and
@@ -267,6 +306,7 @@ if [ -n "$LOG_FILE" ]; then
 else
   LLVM_BUILD_PATH="$LLVM_BUILD_DIR" scripts/build-llvm-project.sh "${LLVM_CMAKE_ARGS[@]}" 2>&1
   LLVM_BUILD_CODE=$?
+fi
 fi
 
 LLVM_BUILD_END=$(date +%s)
@@ -389,6 +429,7 @@ fi
   echo ""
   echo "=== Summary ==="
   echo "LLVM Commit: $SHORT_LLVM"
+  echo "LLVM: $LLVM_SOURCE"
   echo "Build: ${BUILD_TIME}s (exit $BUILD_CODE)"
   echo "Test: ${TEST_TIME}s (exit $TEST_CODE)"
   echo "Mode: $([ "$COMPAT_MODE" = "1" ] && echo 'COMPAT_MODE' || echo 'NORMAL')"
