@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 import triton.language as tl
+from tritonparse.backend import normalize_accelerator_device_string
 from tritonparse.tools.load_tensor import load_tensor
 from tritonparse.tp_logger import logger
 
@@ -242,8 +243,6 @@ def _create_base_tensor(arg_info) -> torch.Tensor:
     Returns:
         torch.Tensor: The created base tensor
     """
-    from tritonparse.backend import normalize_accelerator_device_string
-
     device = normalize_accelerator_device_string(arg_info.get("device", "cpu"))
 
     if arg_info.get("blob_path"):

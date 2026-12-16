@@ -10,12 +10,15 @@ reproducer scripts embed their own copy of the helpers (see
 ``extract_utility_functions``), so each check also runs against that copy.
 """
 
+import ast
+import builtins
 import hashlib
 import io
 import tempfile
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import torch
 from tritonparse._json_compat import dumps, loads
@@ -71,13 +74,27 @@ def _tensor_arg(
     }
 
 
+def _exec_without_tritonparse(source: str) -> dict[str, Any]:
+    """Exec generated helpers; any tritonparse import they make raises."""
+
+    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.partition(".")[0] == "tritonparse":
+            raise ModuleNotFoundError(f"generated helpers import {name!r}")
+        return builtins.__import__(name, *args, **kwargs)
+
+    namespace: dict[str, Any] = {
+        "__builtins__": {**vars(builtins), "__import__": guarded_import}
+    }
+    exec(compile(source, "<reproducer>", "exec"), namespace)
+    return namespace
+
+
 def _rebuilders() -> Iterator[tuple[str, Callable]]:
     """Yield create_args_from_json from the library and from generated scripts."""
     yield "library", create_args_from_json
     for embed_context in (False, True):
-        namespace = {}
         source = extract_utility_functions(embed_context=embed_context)
-        exec(compile(source, "<reproducer>", "exec"), namespace)
+        namespace = _exec_without_tritonparse(source)
         yield (
             f"generated(embed_context={embed_context})",
             namespace["create_args_from_json"],
@@ -133,6 +150,50 @@ class CaptureRoundTripTest(unittest.TestCase):
         rebuilt = self._rebuild_from_capture(torch.randn(2, 3).t())
         self.assertEqual(list(rebuilt.shape), [3, 2])
         self.assertEqual(list(rebuilt.stride()), [1, 3])
+
+
+class GeneratedScriptWithoutTritonparseTest(unittest.TestCase):
+    """Reproducer scripts are run where tritonparse is not installed."""
+
+    def test_extracted_source_has_no_tritonparse_imports(self) -> None:
+        for embed_context in (False, True):
+            with self.subTest(embed_context=embed_context):
+                tree = ast.parse(extract_utility_functions(embed_context=embed_context))
+                tritonparse_imports: list[str] = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if alias.name.partition(".")[0] == "tritonparse":
+                                tritonparse_imports.append(alias.name)
+                    elif isinstance(node, ast.ImportFrom):
+                        if (
+                            node.module
+                            and node.module.partition(".")[0] == "tritonparse"
+                        ):
+                            tritonparse_imports.append(node.module)
+                self.assertEqual(tritonparse_imports, [])
+
+    def test_tensor_args_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            blob_path = _save_blob(torch.arange(8.0), directory)
+            args = {
+                "RANDOM": _tensor_arg([4, 8], [8, 1], 0),
+                "SAVED": _tensor_arg([8], [1], 0, blob_path=blob_path),
+            }
+            for embed_context in (False, True):
+                with self.subTest(embed_context=embed_context):
+                    namespace = _exec_without_tritonparse(
+                        extract_utility_functions(embed_context=embed_context)
+                    )
+                    _, rebuilt = namespace["create_args_from_json"](
+                        {"extracted_args": args}
+                    )
+                    self.assertEqual(rebuilt["RANDOM"].shape, (4, 8))
+                    self.assertTrue(torch.equal(rebuilt["SAVED"], torch.arange(8.0)))
+                    self.assertEqual(
+                        namespace["normalize_accelerator_device_string"]("cuda:2"),
+                        "cuda:0",
+                    )
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 """
 Function extractor for reproducer utility functions.
 
-This module extracts utility functions from utils.py and load_tensor.py
+This module extracts utility functions from utils.py, load_tensor.py and backend.py
 using AST parsing, and generates standalone code for reproducers.
 
 It also provides utilities for extracting kernel functions with their
@@ -60,12 +60,14 @@ def extract_utility_functions(embed_context: bool = False) -> str:
     load_tensor_source = _read_source_from_package(
         "tritonparse.tools", "load_tensor.py"
     )
+    backend_source = _read_source_from_package("tritonparse", "backend.py")
 
     # Parse source files
     utils_tree, utils_lines = _parse_source_code(utils_source, "utils.py")
     load_tensor_tree, load_tensor_lines = _parse_source_code(
         load_tensor_source, "load_tensor.py"
     )
+    backend_tree, backend_lines = _parse_source_code(backend_source, "backend.py")
 
     # Define what to extract (in dependency order)
     # When embed_context=True, we don't need create_args_from_json_file
@@ -111,6 +113,13 @@ def extract_utility_functions(embed_context: bool = False) -> str:
     extracted_parts.extend(
         _extract_functions(
             load_tensor_tree, load_tensor_lines, load_tensor_function_names
+        )
+    )
+
+    # The helpers below call this, and the script must not import tritonparse
+    extracted_parts.extend(
+        _extract_functions(
+            backend_tree, backend_lines, ["normalize_accelerator_device_string"]
         )
     )
 
