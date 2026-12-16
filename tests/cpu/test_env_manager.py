@@ -5,7 +5,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 class EnvironmentManagerTest(unittest.TestCase):
@@ -247,6 +247,29 @@ class EnvironmentManagerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             manager._ensure_conda_env("test_env")
         self.assertIn("conda not found", str(ctx.exception))
+
+    def test_ensure_conda_env_not_available_suggests_matching_installer(self):
+        """The suggested miniconda installer must match the machine."""
+        from tritonparse.bisect.env_manager import EnvironmentManager
+
+        manager = EnvironmentManager(Path("/tmp/oss-triton"), MagicMock())
+        failed = MagicMock(success=False, stdout="", stderr="conda: not found")
+        manager.executor.run_command = lambda cmd, cwd=None: failed
+
+        for machine, expected, other in (
+            ("x86_64", "Linux-x86_64.sh", "aarch64"),
+            ("aarch64", "Linux-aarch64.sh", "x86_64"),
+            ("arm64", "Linux-aarch64.sh", "x86_64"),
+        ):
+            with self.subTest(machine=machine):
+                with patch(
+                    "tritonparse.bisect.env_manager.platform.machine",
+                    return_value=machine,
+                ):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        manager._ensure_conda_env("test_env")
+                self.assertIn(expected, str(ctx.exception))
+                self.assertNotIn(other, str(ctx.exception))
 
     def test_ensure_conda_env_exists(self):
         """Test when conda env already exists."""
