@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from triton import knobs  # @manual=//triton:triton
 from tritonparse import structured_logging
+from tritonparse.hook_compat import is_hook_chain
 from tritonparse.shared_vars import is_fbcode, TEST_KEEP_OUTPUT
 
 
@@ -156,7 +157,13 @@ def setup_fresh_triton_environment(cache_dir):
 
     knobs.runtime.jit_cache_hook = None
     knobs.runtime.jit_post_compile_hook = None
-    knobs.runtime.launch_enter_hook = None
+    # Upstream reads launch_enter_hook.calls even before any subscriber is
+    # registered. Give the test a private empty chain, not a legacy None slot.
+    knobs.runtime.launch_enter_hook = (
+        type(original_launch_enter_hook)()
+        if is_hook_chain(original_launch_enter_hook)
+        else None
+    )
     knobs.compilation.listener = None
 
     return {
