@@ -1,220 +1,117 @@
 #!/bin/bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
-# install_cuda.sh - Install CUDA toolkit into a custom directory
-#
-# Based on pytorch/.ci/docker/common/install_cuda.sh but installs into
-# CUDA_HOME instead of /usr/local/cuda.
-#
-# Environment Variables:
-#   CUDA_HOME   Installation directory (required)
+# Install the PyTorch bisect toolkit at CUDA_HOME, without replacing an existing install.
+# CUTRACER_INSTALL_CUDA can point to a local copy of the pinned CUTracer script.
 
-set -ex
+set -euo pipefail
 
-if [ -z "$CUDA_HOME" ]; then
-  echo "ERROR: CUDA_HOME is not set"
+: "${CUDA_HOME:?Set CUDA_HOME to a dedicated toolkit directory}"
+if [[ $# != 1 || ! $1 =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?$ ]]; then
+  echo "Usage: install_cuda.sh MAJOR.MINOR[.PATCH]" >&2
   exit 1
 fi
+version=${BASH_REMATCH[1]}
+case "${TARGETARCH:-$(uname -m)}" in
+  amd64|x86_64) arch=x86_64 ;;
+  arm64|aarch64|sbsa) arch=aarch64 ;;
+  *) echo "Unsupported CUDA architecture: ${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;;
+esac
 
-# Skip installation if CUDA is already fully installed
-if [ -f "$CUDA_HOME/lib64/libcudart.so" ] && \
-   [ -f "$CUDA_HOME/include/cudnn.h" ] && \
-   [ -f "$CUDA_HOME/lib64/libcudnn.so" ] && \
-   [ -f "$CUDA_HOME/lib64/libcusparseLt.so" ]; then
-  echo "CUDA already installed at $CUDA_HOME, skipping"
-  exit 0
+# Check both pre-existing installations and CUTracer's output before using them.
+check_toolkit() {
+  local home=$1 output file
+  local files=(include/cuda.h include/cuda_runtime.h lib64/libcudart.so
+               include/cudnn.h lib64/libcudnn.so include/cusparseLt.h lib64/libcusparseLt.so)
+  if [[ $version != 12.4 ]]; then
+    files+=(include/nvshmem.h lib64/libnvshmem_host.so lib64/libnvshmem_device.a)
+  fi
+  for file in "${files[@]}"; do
+    if [[ ! -f $home/$file ]]; then
+      echo "Missing $home/$file" >&2
+      return 1
+    fi
+  done
+  if ! output=$("$home/bin/nvcc" --version) ||
+     [[ ! $output =~ release[[:space:]]+([0-9]+\.[0-9]+)(,|[[:space:]]|$) || ${BASH_REMATCH[1]:-} != "$version" ]]; then
+    echo "Expected nvcc release $version at $home/bin/nvcc" >&2
+    return 1
+  fi
+}
+
+if [[ -e $CUDA_HOME || -L $CUDA_HOME ]]; then
+  shopt -s nullglob dotglob
+  entries=("$CUDA_HOME"/*)
+  if [[ ! -d $CUDA_HOME || -L $CUDA_HOME || ${#entries[@]} != 0 ]]; then
+    if ! check_toolkit "$CUDA_HOME"; then
+      echo "Refusing to overwrite CUDA_HOME=$CUDA_HOME. Choose an empty directory for CUDA $version." >&2
+      exit 1
+    fi
+    echo "CUDA $version already installed at $CUDA_HOME, skipping"
+    exit 0
+  fi
 fi
 
-arch_path=''
-targetarch=${TARGETARCH:-$(uname -m)}
-if [ "${targetarch}" = 'amd64' ] || [ "${targetarch}" = 'x86_64' ]; then
-  arch_path='x86_64'
+# CUTracer starts at 12.6. Keep the original 12.4-only recipe for older bisects.
+install_124() {
+  local base=https://developer.download.nvidia.com/compute platform=x86_64 suffix='' path archive
+  if [[ $arch == aarch64 ]]; then
+    platform=sbsa
+    suffix=_sbsa
+  fi
+  curl -fsSL --retry 3 -o cuda.run "$base/cuda/12.4.1/local_installers/cuda_12.4.1_550.54.15_linux$suffix.run"
+  bash cuda.run --toolkit --silent --toolkitpath="$toolkit"
+  for path in "cudnn/redist/cudnn/linux-$platform/cudnn-linux-${platform}-9.1.0.70_cuda12-archive" \
+              "cusparselt/redist/libcusparse_lt/linux-$platform/libcusparse_lt-linux-${platform}-0.6.2.3-archive"; do
+    archive=${path##*/}
+    curl -fsSL --retry 3 -O "$base/$path.tar.xz"
+    tar xf "$archive.tar.xz"
+    cp -a "$archive/include/." "$toolkit/include/"
+    cp -a "$archive/lib/." "$toolkit/lib64/"
+  done
+}
+
+# Verify the private copy we will execute, whether from a checkout or GitHub.
+revision=fd7fa110a9ba7496a20218a2fc6024a3f2246127
+sha256=3bbc44b85e0a8eda51ae12d5ec321e6883cc1dc7ecb054b2bfdf253256550405
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+get_installer() {
+  local candidate
+  for candidate in "${CUTRACER_INSTALL_CUDA:-}" \
+                   "$script_dir/../../../../../triton/tools/CUTracer/scripts/install_cuda.sh" \
+                   "$script_dir/../../../../CUTracer/scripts/install_cuda.sh"; do
+    if [[ -f $candidate ]]; then
+      cat "$candidate" > "$stage/install_cuda.sh"
+      if sha256sum --check --status <<< "$sha256  $stage/install_cuda.sh"; then
+        return
+      fi
+    fi
+  done
+  curl -fsSL --retry 3 -o "$stage/install_cuda.sh" \
+    "https://raw.githubusercontent.com/facebookexperimental/CUTracer/$revision/scripts/install_cuda.sh"
+  sha256sum --check <<< "$sha256  $stage/install_cuda.sh"
+}
+
+# CUTracer removes cuda and cuda-X.Y under its prefix, and cleans its working
+# directory and /tmp/$USER/cuda_install. Give it private paths for all three.
+stage=''
+scratch=''
+rc=''
+trap 'rc=$?; set +e; rm -rf -- "$stage" "$scratch"; exit "$rc"' EXIT
+parent=$(dirname -- "$CUDA_HOME")
+mkdir -p -- "$parent"
+parent=$(cd -- "$parent" && pwd)
+stage=$(mktemp -d "$parent/.bisect-cuda.XXXXXXXX")
+toolkit=$stage/cuda-$version
+if [[ $version == 12.4 ]]; then
+  (cd "$stage" && install_124)
 else
-  arch_path='sbsa'
+  get_installer
+  scratch=$(mktemp -d /tmp/bisect-cuda.XXXXXXXX)
+  (
+    cd "$stage"
+    USER=${scratch##*/} CUDA_INSTALL_PREFIX=$stage TARGETARCH=$arch INSTALL_NCCL=0 \
+      bash install_cuda.sh "$version"
+  )
 fi
-
-NVSHMEM_VERSION=3.4.5
-
-function install_cuda {
-  version=$1
-  runfile=$2
-  # major_minor is exported for use by downstream scripts
-  export major_minor=${version%.*}
-  rm -rf "${CUDA_HOME}"
-  if [[ ${arch_path} == 'sbsa' ]]; then
-      runfile="${runfile}_sbsa"
-  fi
-  runfile="${runfile}.run"
-  wget -q "https://developer.download.nvidia.com/compute/cuda/${version}/local_installers/${runfile}" -O "${runfile}"
-  chmod +x "${runfile}"
-  ./"${runfile}" --toolkit --silent --toolkitpath="${CUDA_HOME}"
-  rm -f "${runfile}"
-}
-
-function install_cudnn {
-  cuda_major_version=$1
-  cudnn_version=$2
-  mkdir tmp_cudnn && cd tmp_cudnn
-  # cuDNN license: https://developer.nvidia.com/cudnn/license_agreement
-  filepath="cudnn-linux-${arch_path}-${cudnn_version}_cuda${cuda_major_version}-archive"
-  wget -q "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-${arch_path}/${filepath}.tar.xz"
-  tar xf "${filepath}.tar.xz"
-  cp -a "${filepath}/include/"* "${CUDA_HOME}/include/"
-  cp -a "${filepath}/lib/"* "${CUDA_HOME}/lib64/"
-  cd ..
-  rm -rf tmp_cudnn
-}
-
-function install_nvshmem {
-  cuda_major_version=$1      # e.g. "12"
-  nvshmem_version=$2         # e.g. "3.3.9"
-
-  case "${arch_path}" in
-    sbsa)
-      export dl_arch="aarch64"
-      ;;
-    x86_64)
-      export dl_arch="x64"
-      ;;
-    *)
-      export dl_arch="${arch_path}"
-      ;;
-  esac
-
-  tmpdir="tmp_nvshmem"
-  mkdir -p "${tmpdir}" && cd "${tmpdir}"
-
-  # nvSHMEM license: https://docs.nvidia.com/nvshmem/api/sla.html
-  filename="libnvshmem-linux-${arch_path}-${nvshmem_version}_cuda${cuda_major_version}-archive"
-  suffix=".tar.xz"
-  url="https://developer.download.nvidia.com/compute/nvshmem/redist/libnvshmem/linux-${arch_path}/${filename}${suffix}"
-
-  # download, unpack, install
-  wget -q "${url}"
-  tar xf "${filename}${suffix}"
-  cp -a "${filename}/include/"* "${CUDA_HOME}/include/"
-  cp -a "${filename}/lib/"*     "${CUDA_HOME}/lib64/"
-
-  # cleanup
-  cd ..
-  rm -rf "${tmpdir}"
-
-  echo "nvSHMEM ${nvshmem_version} for CUDA ${cuda_major_version} (${arch_path}) installed."
-}
-
-function install_cusparselt {
-  cuda_major_version=$1
-  cusparselt_version=$2
-  mkdir tmp_cusparselt && cd tmp_cusparselt
-  # cuSPARSELt license: https://docs.nvidia.com/cuda/cusparselt/license.html
-  cusparselt_minor=$(echo "${cusparselt_version}" | cut -d. -f2)
-  # Starting from 0.8.0, NVIDIA ships separate archives per CUDA major version
-  if [[ "${cusparselt_minor}" -ge 8 ]]; then
-    CUSPARSELT_NAME="libcusparse_lt-linux-${arch_path}-${cusparselt_version}_cuda${cuda_major_version}-archive"
-  else
-    CUSPARSELT_NAME="libcusparse_lt-linux-${arch_path}-${cusparselt_version}-archive"
-  fi
-  curl --retry 3 -OLs "https://developer.download.nvidia.com/compute/cusparselt/redist/libcusparse_lt/linux-${arch_path}/${CUSPARSELT_NAME}.tar.xz"
-  tar xf "${CUSPARSELT_NAME}.tar.xz"
-  cp -a "${CUSPARSELT_NAME}/include/"* "${CUDA_HOME}/include/"
-  cp -a "${CUSPARSELT_NAME}/lib/"* "${CUDA_HOME}/lib64/"
-  cd ..
-  rm -rf tmp_cusparselt
-}
-
-function install_124 {
-  CUDNN_VERSION=9.1.0.70
-  CUSPARSELT_VERSION=0.6.2.3
-  echo "Installing CUDA 12.4.1 and cuDNN ${CUDNN_VERSION} and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 12.4.1 cuda_12.4.1_550.54.15_linux
-
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_cusparselt 12 $CUSPARSELT_VERSION
-}
-
-function install_126 {
-  CUDNN_VERSION=9.10.2.21
-  CUSPARSELT_VERSION=0.7.1.0
-  echo "Installing CUDA 12.6.3 and cuDNN ${CUDNN_VERSION} and NVSHMEM and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 12.6.3 cuda_12.6.3_560.35.05_linux
-
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_nvshmem 12 $NVSHMEM_VERSION
-
-  install_cusparselt 12 $CUSPARSELT_VERSION
-}
-
-function install_129 {
-  CUDNN_VERSION=9.20.0.48
-  CUSPARSELT_VERSION=0.8.1.1
-  echo "Installing CUDA 12.9.1 and cuDNN ${CUDNN_VERSION} and NVSHMEM and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 12.9.1 cuda_12.9.1_575.57.08_linux
-
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_nvshmem 12 $NVSHMEM_VERSION
-
-  install_cusparselt 12 $CUSPARSELT_VERSION
-}
-
-function install_128 {
-  CUDNN_VERSION=9.20.0.48
-  CUSPARSELT_VERSION=0.7.1.0
-  echo "Installing CUDA 12.8.1 and cuDNN ${CUDNN_VERSION} and NVSHMEM and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 12.8.1 cuda_12.8.1_570.124.06_linux
-
-  install_cudnn 12 $CUDNN_VERSION
-
-  install_nvshmem 12 $NVSHMEM_VERSION
-
-  install_cusparselt 12 $CUSPARSELT_VERSION
-}
-
-function install_130 {
-  CUDNN_VERSION=9.20.0.48
-  CUSPARSELT_VERSION=0.8.1.1
-  echo "Installing CUDA 13.0 and cuDNN ${CUDNN_VERSION} and NVSHMEM and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 13.0.2 cuda_13.0.2_580.95.05_linux
-
-  install_cudnn 13 $CUDNN_VERSION
-
-  install_nvshmem 13 $NVSHMEM_VERSION
-
-  install_cusparselt 13 $CUSPARSELT_VERSION
-}
-
-function install_132 {
-  CUDNN_VERSION=9.20.0.48
-  CUSPARSELT_VERSION=0.8.1.1
-  echo "Installing CUDA 13.2 and cuDNN ${CUDNN_VERSION} and NVSHMEM and cuSparseLt-${CUSPARSELT_VERSION}"
-  install_cuda 13.2.0 cuda_13.2.0_595.45.04_linux
-
-  install_cudnn 13 $CUDNN_VERSION
-
-  install_nvshmem 13 $NVSHMEM_VERSION
-
-  install_cusparselt 13 $CUSPARSELT_VERSION
-}
-
-# idiomatic parameter and option handling in sh
-while test $# -gt 0
-do
-    case "$1" in
-    12.4) install_124;
-        ;;
-    12.6|12.6.*) install_126;
-        ;;
-    12.8|12.8.*) install_128;
-        ;;
-    12.9|12.9.*) install_129;
-        ;;
-    13.0|13.0.*) install_130;
-        ;;
-    13.2|13.2.*) install_132;
-        ;;
-    *) echo "bad argument $1"; exit 1
-        ;;
-    esac
-    shift
-done
+check_toolkit "$toolkit"
+mv -T -- "$toolkit" "$CUDA_HOME"

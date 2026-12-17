@@ -24,29 +24,34 @@ if [ "${targetarch}" != 'amd64' ] && [ "${targetarch}" != 'x86_64' ]; then
   exit 0
 fi
 
-# Skip installation if MAGMA is already installed
-if [ -d "$CUDA_HOME/magma/lib" ] && [ -d "$CUDA_HOME/magma/include" ]; then
+if [[ -f $CUDA_HOME/magma/include/magma.h &&
+      ( -f $CUDA_HOME/magma/lib/libmagma.a || -f $CUDA_HOME/magma/lib/libmagma.so ) ]]; then
   echo "MAGMA already installed at $CUDA_HOME/magma, skipping"
   exit 0
 fi
+if [[ -e $CUDA_HOME/magma || -L $CUDA_HOME/magma ]]; then
+  echo "Refusing to overwrite incomplete MAGMA installation at $CUDA_HOME/magma" >&2
+  exit 1
+fi
 
-export cuda_version=$1
-cuda_version_nodot=${1/./}
+# MAGMA archives are keyed by the CUDA release, not the toolkit patch.
+IFS=. read -r major minor _ <<< "$1"
+cuda_version_nodot=${major}${minor}
 
 MAGMA_VERSION="2.6.1"
 magma_archive="magma-cuda${cuda_version_nodot}-${MAGMA_VERSION}-1.tar.bz2"
 
+tmp_dir=''
+rc=''
+trap 'rc=$?; set +e; rm -rf -- "$tmp_dir"; exit "$rc"' EXIT
+tmp_dir=$(mktemp -d "$CUDA_HOME/.bisect-magma.XXXXXXXX")
 (
-    set -x
-    tmp_dir=$(mktemp -d)
-    pushd "${tmp_dir}"
-    curl -OLs "https://ossci-linux.s3.us-east-1.amazonaws.com/${magma_archive}"
-    tar -xvf "${magma_archive}"
-    mkdir -p "${CUDA_HOME}/magma"
-    mv include "${CUDA_HOME}/magma/include"
-    mv lib "${CUDA_HOME}/magma/lib"
-    popd
-    rm -rf "${tmp_dir}"
+  cd "$tmp_dir"
+  curl --retry 3 -fOLsS "https://ossci-linux.s3.us-east-1.amazonaws.com/${magma_archive}"
+  tar -xf "$magma_archive"
+  mkdir magma
+  mv include lib magma/
 )
+mv -T -- "$tmp_dir/magma" "$CUDA_HOME/magma"
 
 echo "MAGMA ${MAGMA_VERSION} installed to ${CUDA_HOME}/magma"

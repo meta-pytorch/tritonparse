@@ -1,19 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-"""
-Tests for the architecture handling in the bisect shell scripts.
+"""Offline tests of PyTorch bisect preparation, including the CUTracer adapter.
 
-``prepare_build_pytorch.sh`` and ``install_magma.sh`` are run with stub
-``uname``, ``pip``, ``curl`` and ``tar`` executables first on PATH, so the tests
-need no network access, CUDA toolkit or PyTorch checkout.
-
-Tests cover:
-- mkl-static and mkl-include are only installed on x86_64
-- the prebuilt (x86-64 only) MAGMA archive is only installed on x86_64
-- the rest of prepare_build_pytorch.sh still runs on other architectures
+The installer, package manager and downloads are stubbed. No toolkit, network
+access or PyTorch checkout is required.
 """
 
+import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -57,7 +52,8 @@ class _ScriptTestCase(unittest.TestCase):
         )
         _write_executable(
             self.bin_dir / "tar",
-            'echo "tar $*" >> "$CALLS"\nmkdir -p include lib\n',
+            'echo "tar $*" >> "$CALLS"\nmkdir -p include lib\n'
+            "touch include/magma.h lib/libmagma.a\n",
         )
 
     def run_script(
@@ -93,18 +89,134 @@ class _ScriptTestCase(unittest.TestCase):
         return self.calls.read_text().splitlines()
 
 
+class InstallCudaTest(_ScriptTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = self.root / "custom cuda"
+        self.fixture = self.root / "toolkit"
+        for folder in ("bin", "include", "lib64"):
+            (self.fixture / folder).mkdir(parents=True)
+        _write_executable(
+            self.fixture / "bin/nvcc",
+            'echo "Cuda compilation tools, release $RELEASE, V$RELEASE.1"\n',
+        )
+        for name in ("cuda", "cuda_runtime", "cudnn", "cusparseLt", "nvshmem"):
+            (self.fixture / "include" / f"{name}.h").touch()
+        for name in ("cudart", "cudnn", "cusparseLt", "nvshmem_host"):
+            (self.fixture / "lib64" / f"lib{name}.so").touch()
+        (self.fixture / "lib64/libnvshmem_device.a").touch()
+        self.installer = self.root / "cutracer.sh"
+        _write_executable(
+            self.installer,
+            "set -eu\n"
+            '[[ $PWD == "$CUDA_INSTALL_PREFIX" && $PWD != "$CUDA_HOME" ]]\n'
+            "[[ -d /tmp/$USER && $USER == bisect-cuda.* ]]\n"
+            'echo "CUTracer $1 $TARGETARCH $INSTALL_NCCL" >> "$CALLS"\n'
+            'cp -a "$FIXTURE" "$CUDA_INSTALL_PREFIX/cuda-$1"\n',
+        )
+        # Pin the test copy to the stub, exercising the real checksum check.
+        digest = hashlib.sha256(self.installer.read_bytes()).hexdigest()
+        self.script = self.root / "wrapper.sh"
+        self.script.write_text(
+            re.sub(
+                r"(?m)^sha256=[0-9a-f]{64}$",
+                f"sha256={digest}",
+                get_script_path("install_cuda.sh").read_text(),
+            )
+        )
+        _write_executable(
+            self.bin_dir / "curl",
+            "set -eu\n"
+            'echo "curl $*" >> "$CALLS"\n'
+            "while [[ $1 != -o ]]; do shift; done\n"
+            'cp "${DOWNLOAD:-$CUTRACER_INSTALL_CUDA}" "$2"\n',
+        )
+
+    def install(
+        self, version: str = "13.4", release: str = "13.4", **env: str
+    ) -> subprocess.CompletedProcess:
+        return self.run_script(
+            self.script,
+            version,
+            machine="x86_64",
+            CUDA_HOME=str(self.home),
+            CUTRACER_INSTALL_CUDA=str(self.installer),
+            FIXTURE=str(self.fixture),
+            RELEASE=release,
+            **env,
+        )
+
+    def test_install_and_reuse(self) -> None:
+        for target, arch in (("amd64", "x86_64"), ("arm64", "aarch64")):
+            with self.subTest(target=target):
+                self.home = self.root / target / "custom cuda"
+                if target == "amd64":
+                    self.home.mkdir(parents=True)
+                proc = self.install("13.4.3", TARGETARCH=target)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.recorded_calls(), [f"CUTracer 13.4 {arch} 0"])
+                proc = self.install(TARGETARCH=target)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.recorded_calls(), [])
+
+    def test_preserves_wrong_version_and_incomplete_homes(self) -> None:
+        shutil.copytree(self.fixture, self.home)
+        sentinel = self.home / ".keep"
+        sentinel.touch()
+        for release in ("13.0", "13.40", "13.4"):
+            with self.subTest(release=release):
+                if release == "13.4":
+                    (self.home / "lib64/libnvshmem_host.so").unlink()
+                proc = self.install(release=release)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Refusing to overwrite", proc.stderr)
+                self.assertTrue(sentinel.is_file())
+                self.assertEqual(self.recorded_calls(), [])
+
+    def test_bad_installer_output_is_not_published(self) -> None:
+        proc = self.install(release="13.2")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Expected nvcc release 13.4", proc.stderr)
+        self.assertFalse(self.home.exists())
+
+    def test_downloads_pinned_installer_for_older_release(self) -> None:
+        download = self.installer.rename(self.root / "download.sh")
+        proc = self.install("12.8.1", release="12.8", DOWNLOAD=str(download))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        fetch, install = self.recorded_calls()
+        self.assertRegex(
+            fetch, r"^curl .*CUTracer/[0-9a-f]{40}/scripts/install_cuda\.sh$"
+        )
+        self.assertEqual(install, "CUTracer 12.8 x86_64 0")
+
+    def test_mismatched_local_and_downloaded_scripts_are_not_run(self) -> None:
+        self.installer.write_text('echo "unexpected" >> "$CALLS"\n')
+        proc = self.install()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.home.exists())
+        (call,) = self.recorded_calls()
+        self.assertTrue(call.startswith("curl "), call)
+
+    def test_legacy_124_does_not_require_nvshmem(self) -> None:
+        shutil.copytree(self.fixture, self.home)
+        (self.home / "include/nvshmem.h").unlink()
+        proc = self.install("12.4", release="12.4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.recorded_calls(), [])
+
+
 class InstallMagmaArchitectureTest(_ScriptTestCase):
     """The prebuilt MAGMA archive only contains x86-64 objects."""
 
     def install_magma(
-        self, machine: str, targetarch: Optional[str] = None
+        self, machine: str, targetarch: Optional[str] = None, version: str = "13.4"
     ) -> "tuple[subprocess.CompletedProcess, Path]":
         cuda_home = self.root / "cuda"
         shutil.rmtree(cuda_home, ignore_errors=True)
         cuda_home.mkdir()
         proc = self.run_script(
             get_script_path("install_magma.sh"),
-            "13.0",
+            version,
             machine=machine,
             targetarch=targetarch,
             CUDA_HOME=str(cuda_home),
@@ -122,8 +234,27 @@ class InstallMagmaArchitectureTest(_ScriptTestCase):
                 curl_calls = [c for c in self.recorded_calls() if c.startswith("curl")]
                 self.assertEqual(len(curl_calls), 1)
                 self.assertTrue(
-                    curl_calls[0].endswith("/magma-cuda130-2.6.1-1.tar.bz2")
+                    curl_calls[0].endswith("/magma-cuda134-2.6.1-1.tar.bz2")
                 )
+
+    def test_partial_magma_is_not_reused_or_overwritten(self) -> None:
+        proc, home = self.install_magma("x86_64")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (home / "magma/include/magma.h").unlink()
+        proc = self.run_script(
+            get_script_path("install_magma.sh"),
+            "13.4",
+            machine="x86_64",
+            CUDA_HOME=str(home),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue((home / "magma/lib/libmagma.a").is_file())
+        self.assertEqual(self.recorded_calls(), [])
+
+    def test_patch_versions_select_the_release_archive(self) -> None:
+        proc, _ = self.install_magma("x86_64", version="13.0.3")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("/magma-cuda130-2.6.1-1.tar.bz2", self.recorded_calls()[0])
 
     def test_other_architectures_skip_the_archive(self) -> None:
         # `uname -m` says aarch64, or Docker's TARGETARCH says arm64.
@@ -189,9 +320,9 @@ class PrepareBuildPytorchArchitectureTest(_ScriptTestCase):
                 calls = self.recorded_calls()
                 self.assertFalse([c for c in calls if "mkl" in c], calls)
                 # The remaining steps still run.
-                self.assertIn("install_cuda.sh 13.0", calls)
+                self.assertIn("install_cuda.sh 13.4", calls)
                 self.assertIn("pip install --group dev", calls)
-                self.assertIn("install_magma.sh 13.0", calls)
+                self.assertIn("install_magma.sh 13.4", calls)
                 self.assertTrue([c for c in calls if "--index-url" in c], calls)
                 self.assertTrue([c for c in calls if c.startswith("pip install -r")])
                 self.assertIn("preparation completed successfully", proc.stdout)

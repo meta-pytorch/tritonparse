@@ -2,15 +2,15 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # prepare_build_pytorch.sh - Install PyTorch build dependencies
 #
-# This script installs dev dependencies, MKL, MAGMA, and builds the vendored
-# Triton copy. It is intended to be run once before repeated bisect builds.
+# This script installs dev dependencies, MKL, MAGMA, and PyTorch's pinned
+# Triton wheel once before repeated bisect builds.
 #
 # Environment Variables (set by the caller):
 #   PYTORCH_SRC_DIR  Path to the PyTorch source checkout (required)
 #   VISION_SRC_DIR   Path to the torchvision source checkout (required)
 #   CUDA_HOME        CUDA toolkit directory (required)
 #   USE_UV           Use uv package manager instead of pip (default: 0)
-#   CUDA_VERSION     CUDA version to install (default: 12.8)
+#   CUDA_VERSION     CUDA version to install (default: 13.4)
 
 set -e
 
@@ -30,7 +30,7 @@ if [ -z "$CUDA_HOME" ]; then
 fi
 
 USE_UV=${USE_UV:-0}
-CUDA_VERSION=${CUDA_VERSION:-13.0}
+CUDA_VERSION=${CUDA_VERSION:-13.4}
 
 if [[ "$USE_UV" == "1" ]]; then
   PIP="uv pip"
@@ -65,12 +65,12 @@ fi
 echo "Installing MAGMA..."
 bash "${SCRIPT_DIR}/install_magma.sh" "$CUDA_VERSION"
 
-# Step 4: Install Triton (PyTorch's vendored copy)
-echo "Installing vendored Triton..."
+# Step 4: Install PyTorch's pinned Triton wheel
+echo "Installing pinned Triton..."
 TRITON_VERSION="triton==$(cat .ci/docker/triton_version.txt)"
 TRITON_COMMIT_ID="$(head -c 8 .ci/docker/ci_commit_pins/triton.txt)"
 DOWNLOAD_PYTORCH_ORG="https://download.pytorch.org/whl"
-$PIP install --index-url ${DOWNLOAD_PYTORCH_ORG}/nightly/ $TRITON_VERSION+git${TRITON_COMMIT_ID}
+$PIP install --index-url "${DOWNLOAD_PYTORCH_ORG}/nightly/" "${TRITON_VERSION}+git${TRITON_COMMIT_ID}"
 
 # Step 5: Install timm and huggingface from commit pins
 PINS_DIR=".ci/docker/ci_commit_pins"

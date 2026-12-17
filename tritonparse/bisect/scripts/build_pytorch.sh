@@ -28,6 +28,10 @@ if [ -z "$CUDA_HOME" ]; then
   exit 1
 fi
 export CUDA_HOME
+targetarch=${TARGETARCH:-$(uname -m)}
+if [[ ( $targetarch == amd64 || $targetarch == x86_64 ) && -d $CUDA_HOME/magma ]]; then
+  export MAGMA_HOME=${MAGMA_HOME:-$CUDA_HOME/magma}
+fi
 
 USE_UV=${USE_UV:-0}
 
@@ -63,7 +67,7 @@ fi
 # Build torchvision
 if [ ! -d "$VISION_SRC_DIR" ]; then
   echo "ERROR: torchvision not found at $VISION_SRC_DIR"
-  echo "Run prepare_build_pytorch.sh first to clone it."
+  echo "Set VISION_SRC_DIR to an existing torchvision checkout."
   exit 1
 fi
 echo "Building torchvision..."
