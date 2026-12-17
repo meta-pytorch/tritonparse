@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import inspect
 import io
+import linecache
 import logging
 import math
 import os
@@ -578,9 +579,6 @@ def convert(obj):
     Returns:
         A serializable version of the input object where dataclasses are converted to dictionaries
     """
-    import torch
-    from triton.language.core import constexpr, dtype
-
     # 1. primitives that JSON already supports  -------------------------------
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
@@ -626,6 +624,10 @@ def convert(obj):
         if hasattr(obj, "name"):
             layout_info["name"] = convert(obj.name)
         return layout_info
+
+    # Keep imports off the recursive path for JSON scalars and containers.
+    import torch
+    from triton.language.core import constexpr, dtype
 
     # 4. Common Triton constexpr objects
     if isinstance(obj, constexpr):
@@ -781,10 +783,45 @@ def get_stack_trace(skip=1):
         List[Dict]: List of frame information dictionaries containing line numbers,
                    function names, filenames, and code snippets
     """
+    import torch
     from torch.utils._traceback import CapturedTraceback
 
+    captured = CapturedTraceback.extract(skip=skip)
+    # Use the same symbolized frames as summary(), without allocating a
+    # traceback.FrameSummary and then unpacking it for every frame.
+    profiler = getattr(torch._C, "_profiler", None)
+    symbolize = getattr(profiler, "symbolize_tracebacks", None)
+    tb = getattr(captured, "tb", None)
+    offset = getattr(captured, "skip", None)
+    if callable(symbolize) and tb is not None and isinstance(offset, int):
+        try:
+            (raw,) = symbolize([tb])
+            if raw:
+                return [
+                    {
+                        "line": item["line"],
+                        "name": item["name"],
+                        "filename": item["filename"],
+                        "loc": linecache.getline(
+                            item["filename"], item["line"]
+                        ).strip(),
+                    }
+                    for item in reversed(raw[offset:])
+                ]
+        except (
+            AttributeError,
+            IndexError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ):
+            # Private profiler signatures and frame schemas can differ by build.
+            # Let PyTorch's own adapter handle this traceback below.
+            pass
+
     frames = []
-    for frame in CapturedTraceback.extract(skip=skip).summary():
+    for frame in captured.summary():
         frames.append(
             {
                 "line": frame.lineno,
@@ -1410,6 +1447,10 @@ def _extract_compilation_input_metadata(
         }
 
 
+class _LaunchMetadata(dict):
+    """Launch metadata already normalized by convert."""
+
+
 class TritonJsonFormatter(logging.Formatter):
     """
     Format log records as JSON for Triton compilation tracing.
@@ -1430,7 +1471,11 @@ class TritonJsonFormatter(logging.Formatter):
         log_entry["timestamp"] = f"{base}.{micros:06d}Z"
         if payload is not None:
             log_entry["payload"] = loads(payload)
-        clean_log_entry = convert(log_entry)
+        clean_log_entry = (
+            log_entry
+            if getattr(record, "_json_ready", False) and payload is None
+            else convert(log_entry)
+        )
         # NDJSON format requires a newline at the end of each line
         json_str = dumps(clean_log_entry)
         return json_str + "\n"
@@ -1775,7 +1820,20 @@ def trace_structured_triton(
     payload = payload_fn()
     # Use a custom factory to create the record with simplified parameters
     record = create_triton_log_record(metadata=metadata_dict, payload=payload)
-    # Log the custom record
+    # Filters and other handlers can enrich a record after metadata_fn runs.
+    # Only skip the second conversion for the unmodified built-in pipeline.
+    handler = TRITON_TRACE_HANDLER
+    record._json_ready = (
+        isinstance(custom_metadata, _LaunchMetadata)
+        and _virtual_target is None
+        and type(triton_trace_log) is logging.Logger
+        and not triton_trace_log.filters
+        and not triton_trace_log.propagate
+        and type(handler) is TritonTraceHandler
+        and type(handler.formatter) is TritonJsonFormatter
+        and not handler.filters
+        and triton_trace_log.handlers == [handler]
+    )
     triton_trace_log.handle(record)
 
 
@@ -2288,7 +2346,9 @@ class LaunchHookImpl:
                 2
             ]  # Now contains detailed arg info
             trace_data["extracted_inductor_args"] = launch_metadata_tritonparse[3]
-        trace_structured_triton("launch", metadata_fn=lambda: convert(trace_data))
+        trace_structured_triton(
+            "launch", metadata_fn=lambda: _LaunchMetadata(convert(trace_data))
+        )
 
 
 def maybe_enable_trace_launch():
