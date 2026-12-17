@@ -29,9 +29,9 @@ TRITON_SOURCE_DIR="/tmp/triton"
 AVAILABLE_SPACE=$(df /tmp | tail -1 | awk '{print $4}')
 REQUIRED_SPACE=10485760 # 10GB in KB
 if [ "$AVAILABLE_SPACE" -lt "$REQUIRED_SPACE" ]; then
-    echo "⚠️ WARNING: Low disk space. Available: $(($AVAILABLE_SPACE / 1024 / 1024))GB, Recommended: 10GB"
+    echo "⚠️ WARNING: Low disk space. Available: $((AVAILABLE_SPACE / 1024 / 1024))GB, Recommended: 10GB"
 else
-    echo "✅ Sufficient disk space available: $(($AVAILABLE_SPACE / 1024 / 1024))GB"
+    echo "✅ Sufficient disk space available: $((AVAILABLE_SPACE / 1024 / 1024))GB"
 fi
 
 # Ensure we're in the conda environment
@@ -52,6 +52,7 @@ if [ -z "${CONDA_HOME:-}" ]; then
         CONDA_HOME="/opt/miniconda3"
     fi
 fi
+# shellcheck disable=SC1091
 source "${CONDA_HOME}/etc/profile.d/conda.sh"
 conda activate "$CONDA_ENV"
 
@@ -140,13 +141,7 @@ pip install ninja cmake wheel pybind11
 echo "Installing Triton requirements..."
 pip install -r python/requirements.txt
 
-# Set environment to use clang compiler for faster compilation IF available.
-# In the GitHub-hosted Ubuntu CI path, .ci/setup.sh apt-installs clang-19;
-# in the container CI path (pytorch/almalinux-builder:cuda13.0) only gcc
-# (gcc-toolset-13) is preinstalled, so we fall back to gcc to let CMake
-# auto-detect rather than failing with "Could not find compiler clang++".
-# Local development on a workstation without clang also benefits from
-# this fallback.
+# Prefer clang for a local source build; otherwise use CMake's default compiler.
 if command -v clang &>/dev/null && command -v clang++ &>/dev/null; then
     echo "Setting up clang compiler for faster compilation..."
     export CC=clang
@@ -209,8 +204,7 @@ else
     python -c "import sys; print('\n'.join(sys.path))"
     echo ""
     echo "Checking if triton directory exists in site-packages:"
-    python -c "import site; print([p for p in site.getsitepackages()])" 2>/dev/null || echo "Could not get site-packages"
-    find $(python -c "import site; print(' '.join(site.getsitepackages()))" 2>/dev/null) -name "*triton*" 2>/dev/null || echo "Could not find triton in site-packages"
+    python -c 'import site; from pathlib import Path; print([str(p) for root in site.getsitepackages() for p in Path(root).glob("*triton*")])'
 
     # Clean up cache on failure to prevent corruption
     echo "🧹 Cleaning up cache due to installation failure..."
