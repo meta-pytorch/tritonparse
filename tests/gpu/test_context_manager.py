@@ -28,6 +28,25 @@ from tritonparse.shared_vars import TEST_KEEP_OUTPUT
 class TestContextManager(GPUTestBase):
     """Tests for TritonParseManager context manager."""
 
+    def _assert_workload_compilations(self, output_dir: str) -> None:
+        # Neither the hand-written add nor the Inductor add alone is enough:
+        # both must have real compilation records in each output layout.
+        names = set()
+        for filename in os.listdir(output_dir):
+            if not filename.endswith(".ndjson.gz"):
+                continue
+            with gzip.open(
+                os.path.join(output_dir, filename), "rt", encoding="utf-8"
+            ) as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if event.get("event_type") == "compilation":
+                        self.assertFalse(event.get("is_fake"), event.get("fake_reason"))
+                        names.add(event["payload"]["metadata"]["name"])
+        self.assertEqual(names, {"add_kernel", "triton_poi_fused_add_0"}, output_dir)
+
     def test_context_manager_with_split_compilations(self):
         """Test TritonParseManager context manager with split_inductor_compilations parameter"""
 
@@ -75,10 +94,15 @@ class TestContextManager(GPUTestBase):
         temp_output_dir_split_true = tempfile.mkdtemp()
         temp_output_dir_split_false = tempfile.mkdtemp()
 
+        # Keep both workload kernels in each layout, but not the ROCm
+        # benchmarker's cache-flush kernel, which can be launch-only.
+        workload = "add_kernel,triton_*" if torch.version.hip else None
+
         # Test 1: split_inductor_compilations=True
         print("\n=== Testing split_inductor_compilations=True ===")
         with tritonparse.context_manager.TritonParseManager(
             enable_trace_launch=True,
+            kernel_allowlist=workload,
             split_inductor_compilations=True,
             out=temp_output_dir_split_true,
         ) as manager:
@@ -126,6 +150,7 @@ class TestContextManager(GPUTestBase):
         print("\n=== Testing split_inductor_compilations=False ===")
         with tritonparse.context_manager.TritonParseManager(
             enable_trace_launch=True,
+            kernel_allowlist=workload,
             split_inductor_compilations=False,
             out=temp_output_dir_split_false,
         ) as manager:
@@ -164,65 +189,8 @@ class TestContextManager(GPUTestBase):
         for f in output_files_split_false:
             print(f"  - {f}")
 
-        # Check compilation events in parsed output for split=False
-        ndjson_gz_files_split_false = [
-            f for f in output_files_split_false if f.endswith(".ndjson.gz")
-        ]
-        self.assertGreater(
-            len(ndjson_gz_files_split_false),
-            0,
-            "No .ndjson.gz files found in split=False parsed output",
-        )
-
-        compilation_count_split_false = 0
-        compilation_names_found = []
-        expected_compilation_names = {"add_kernel", "triton_poi_fused_add_0"}
-
-        for ndjson_gz_file in ndjson_gz_files_split_false:
-            ndjson_gz_path = os.path.join(temp_output_dir_split_false, ndjson_gz_file)
-            with gzip.open(ndjson_gz_path, "rt", encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        event_data = json.loads(line.strip())
-                        if event_data.get("event_type") == "compilation":
-                            compilation_count_split_false += 1
-
-                            # Extract and validate the compilation name
-                            compilation_name = (
-                                event_data.get("payload", {})
-                                .get("metadata", {})
-                                .get("name")
-                            )
-                            if compilation_name:
-                                compilation_names_found.append(compilation_name)
-                                self.assertIn(
-                                    compilation_name,
-                                    expected_compilation_names,
-                                    f"Unexpected compilation name: '{compilation_name}'. "
-                                    f"Expected one of: {expected_compilation_names}",
-                                )
-                    except json.JSONDecodeError:
-                        continue
-
-        print(
-            f"Compilation events found (split=False): {compilation_count_split_false}"
-        )
-        print(f"Compilation names found: {compilation_names_found}")
-
-        self.assertGreater(
-            compilation_count_split_false,
-            0,
-            "Expected at least 1 compilation event in split=False output",
-        )
-
-        # Verify all compilation names are from the expected set
-        unique_names_found = set(compilation_names_found)
-        self.assertTrue(
-            unique_names_found.issubset(expected_compilation_names),
-            f"Found unexpected compilation names: {unique_names_found - expected_compilation_names}. "
-            f"Expected only: {expected_compilation_names}",
-        )
-        print(f"✓ All compilation names are valid: {unique_names_found}")
+        self._assert_workload_compilations(temp_output_dir_split_true)
+        self._assert_workload_compilations(temp_output_dir_split_false)
 
         # Verify the key difference: split=False should have one fewer file
         self.assertEqual(

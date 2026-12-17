@@ -22,8 +22,20 @@ TEST_TYPE=all bash .ci/run-tests.sh
 
 ## Running tests
 
-`run-tests.sh` accepts `CONDA_ENV`. Set `TEST_TYPE=cpu`, `TEST_TYPE=cuda` (or `gpu`), or `TEST_TYPE=all` (the default). `COVERAGE=true` enables coverage reporting and `VERBOSE=false` disables verbose discovery.
+`run-tests.sh` accepts a named `CONDA_ENV` or an activated virtual environment. `TEST_TYPE=cpu` includes `tests/cpu`, `tests/ai` and `tests/compat_builder`. Use `TEST_TYPE=cuda` (or `gpu`) for `tests/gpu`, or `TEST_TYPE=all` (the default) for full discovery. `COVERAGE=true` enables coverage reporting and `VERBOSE=false` disables verbose discovery.
 
-## GPU CI coverage
+## GitHub Actions
 
-The GitHub Actions workflow tests the upstream Triton nightly on A10G, H100 and MI350, and PyTorch's bundled Triton on A10G. See [test.yml](../.github/workflows/test.yml) for the runner labels and Python environments.
+[Tests](../.github/workflows/test.yml) resolves one wheel on a CPU runner before the nightly jobs start. The [resolver](triton_nightly_pin.py) uses the latest scheduled `triton-lang/triton` main build with an x86-64 artifact, even if the subsequent Azure publish failed. It checks the public archive against GitHub's SHA-256 before opening it, then selects a wheel matching both the build commit and the interpreter's supported tags, including `cp312-abi3` on CPython 3.14. It never falls back to an unpinned install. It logs builds with missing artifacts and fails CI if no usable build exists within seven days.
+
+| Check | Runner | PyTorch | Triton |
+| --- | --- | --- | --- |
+| `test-cpu` | Ubuntu | CPU nightly | Upstream wheel |
+| `test-from-nightly` | A10G | cu134 nightly | Upstream wheel |
+| `test-h100-nightly` | H100 | cu134 nightly | Upstream wheel |
+| `test-rocm-nightly` | MI350 | rocm10.2 nightly, gfx950 | Upstream wheel |
+| `test-from-pip` | A10G | cu130 compatibility | PyTorch's pinned dependency |
+
+The [shared setup](test.sh) uses fresh uv environments without uploading dependency caches. NVIDIA jobs use a Python image with a C compiler and the host GPU driver. On older hosts the cu134 jobs extract the checksum-pinned CUDA compatibility libraries without installing a system toolkit. The MI350 job runs directly on the host. Nightly jobs check the installed Triton distribution's commit and reject PyTorch builds older than seven days; the independent cu130 compatibility job has no freshness requirement.
+
+Every GPU job checks its device and runs a small computation before test discovery. NVIDIA jobs also require a real `nvdisasm`, SASS instructions mapped to Python source and identical SASS after parsing in all three compression modes. Virtual-target capture tests code generation, not execution on the virtual device.

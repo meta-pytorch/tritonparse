@@ -8,9 +8,9 @@ TORCHINDUCTOR_FX_GRAPH_CACHE=0 python -m unittest tests.gpu.test_structured_logg
 ```
 """
 
-import gzip
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -27,9 +27,10 @@ from parameterized import parameterized  # @manual
 from tests.test_utils import GPUTestBase, is_amd_gpu
 from triton.compiler import ASTSource, IRSource  # @manual=//triton:triton
 from triton.knobs import CompileTimes  # @manual=//triton:triton
+from tritonparse.parse.ir_parser import extract_sass_pc_mappings
 from tritonparse.shared_vars import TEST_KEEP_OUTPUT
 from tritonparse.structured_logging import convert, extract_python_source_info
-from tritonparse.tools.compression import open_compressed_file
+from tritonparse.tools.compression import detect_compression, open_compressed_file
 from tritonparse.tools.disasm import is_nvdisasm_available
 
 
@@ -135,6 +136,86 @@ class TestStructuredLogging(GPUTestBase):
         self.assertEqual(convert(nested_structure), expected_nested)
         print("✓ Convert function tests passed")
 
+    def _enable_sass(self) -> bool:
+        # The Triton wheel can ship nvdisasm even on ROCm hosts.
+        if is_amd_gpu():
+            print("Skipping SASS verification on AMD")
+            return False
+        if not is_nvdisasm_available():
+            if os.getenv("TRITONPARSE_REQUIRE_SASS") == "1":
+                self.fail("TRITONPARSE_REQUIRE_SASS=1 requires an executable nvdisasm")
+            print("Skipping SASS verification: nvdisasm unavailable")
+            return False
+
+        # Triton probes --version on the same tool used by disasm.extract.
+        tool = triton.knobs.nvidia.nvdisasm
+        path = shutil.which(tool.path) or tool.path
+        print(f"nvdisasm: {path} (version {tool.version})")
+        return True
+
+    def _read_trace(
+        self, directory: str, suffix: str, compression: str
+    ) -> tuple[int, list[dict[str, Any]]]:
+        files = [name for name in os.listdir(directory) if name.endswith(suffix)]
+        self.assertTrue(files, f"No {suffix} files found in {directory}")
+        launches = 0
+        compilations = []
+        for name in files:
+            path = os.path.join(directory, name)
+            self.assertEqual(detect_compression(path), compression, path)
+            with open_compressed_file(path) as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    event_type = event.get("event_type")
+                    if event_type == "launch":
+                        launches += 1
+                    elif event_type == "compilation":
+                        compilations.append(event["payload"])
+        return launches, compilations
+
+    def _sass_files(
+        self, compilations: list[dict[str, Any]]
+    ) -> dict[tuple[str, str], str]:
+        artifacts = {}
+        for payload in compilations:
+            kernel_hash = payload["metadata"]["hash"]
+            files = payload["file_content"]
+            names = [name for name in files if name.endswith(".sass")]
+            self.assertTrue(names, f"No SASS for compilation {kernel_hash}")
+            for name in names:
+                content = files[name]
+                self.assertIsInstance(content, str, name)
+                key = (kernel_hash, name)
+                if key in artifacts:
+                    self.assertEqual(content, artifacts[key], f"Conflicting {name}")
+                artifacts[key] = content
+        return artifacts
+
+    def _assert_mapped_sass(self, name: str, content: str) -> None:
+        self.assertRegex(content, r"^Function:[ \t]*\S+", name)
+        # A PC comment alone is enough for the mapper, but not an instruction.
+        instruction = re.compile(
+            r"\s*/\*([0-9a-fA-F]+)\*/\s*(?:@!?U?P\w+\s+)?"
+            r"[A-Z][A-Z0-9_.]*(?:\s+[^;]*)?;"
+        )
+        instruction_pcs = {
+            int(match[1], 16)
+            for line in content.splitlines()
+            if (match := instruction.match(line))
+        }
+        self.assertTrue(instruction_pcs, f"No SASS instructions in {name}")
+        mappings = extract_sass_pc_mappings(content)
+        python_pcs = {
+            pc
+            for pc, loc in mappings.items()
+            if loc["file"].endswith(".py") and loc["line"] > 0
+        }
+        mapped = instruction_pcs & python_pcs
+        self.assertTrue(mapped, f"No instruction PC maps to Python source in {name}")
+        print(f"{name}: {len(mapped)} of {len(instruction_pcs)} PCs map to Python")
+
     @parameterized.expand(
         [
             ("none",),
@@ -166,25 +247,33 @@ class TestStructuredLogging(GPUTestBase):
             test_kernel[grid](x, y, n_elements, BLOCK_SIZE)
             return y
 
-        # Set up test environment
+        enable_sass = self._enable_sass()
         temp_dir = tempfile.mkdtemp()
+        if TEST_KEEP_OUTPUT:
+            print(f"Preserving temporary directory (TEST_KEEP_OUTPUT=1): {temp_dir}")
+        else:
+            self.addCleanup(shutil.rmtree, temp_dir)
         temp_dir_logs = os.path.join(temp_dir, "logs")
         temp_dir_parsed = os.path.join(temp_dir, "parsed_output")
         os.makedirs(temp_dir_logs, exist_ok=True)
         os.makedirs(temp_dir_parsed, exist_ok=True)
         print(f"Temporary directory: {temp_dir}")
         print(f"Compression mode: {compression}")
-        nvdisasm_available = is_nvdisasm_available()
-        if nvdisasm_available:
-            print("✓ nvdisasm tool is available, enabling SASS dumping")
-        else:
-            print("⚠️  nvdisasm tool not available, SASS dumping will be disabled")
 
-        # Initialize logging with conditional SASS dumping and compression mode
+        # An environment override would make all three cases use the same codec.
+        key = "TRITON_TRACE_COMPRESSION"
+        if key in os.environ:
+            self.addCleanup(os.environ.update, {key: os.environ.pop(key)})
+        self.addCleanup(
+            setattr,
+            tritonparse.structured_logging,
+            key,
+            tritonparse.structured_logging.TRITON_TRACE_COMPRESSION,
+        )
         tritonparse.structured_logging.init(
             temp_dir_logs,
             enable_trace_launch=True,
-            enable_sass_dump=nvdisasm_available,
+            enable_sass_dump=enable_sass,
             compression=compression,
         )
 
@@ -198,198 +287,25 @@ class TestStructuredLogging(GPUTestBase):
         run_test_kernel(x)
         torch.cuda.synchronize()
 
-        # Verify log directory
-        self.assertTrue(
-            os.path.exists(temp_dir_logs),
-            f"Log directory {temp_dir_logs} does not exist.",
-        )
-        log_files = os.listdir(temp_dir_logs)
-        self.assertGreater(
-            len(log_files),
-            0,
-            f"No log files found in {temp_dir_logs}. "
-            "Expected log files to be generated during Triton compilation.",
-        )
-        print(f"Found {len(log_files)} log files in {temp_dir_logs}: {log_files}")
+        launches, compilations = self._read_trace(temp_dir_logs, ".ndjson", compression)
+        hashes = {payload["metadata"]["hash"] for payload in compilations}
+        self.assertEqual(len(hashes), 1, "Expected one unique compilation hash")
+        self.assertTrue(all(hashes), "Empty compilation hash")
+        self.assertEqual(launches, 2, "Expected two launch events")
+        raw_sass = self._sass_files(compilations) if enable_sass else {}
+        for (_, name), content in raw_sass.items():
+            self._assert_mapped_sass(name, content)
 
-        def check_event_type_counts_in_logs(log_dir: str) -> dict:
-            """Count 'launch' and unique 'compilation' events in all log files and verify SASS content"""
-            event_counts = {"launch": 0, "sass_found": False}
-            # Track unique compilation hashes
-            compilation_hashes = set()
-
-            for log_file in os.listdir(log_dir):
-                if log_file.endswith(".ndjson"):
-                    log_file_path = os.path.join(log_dir, log_file)
-                    # Use open_compressed_file which auto-detects compression format
-                    with open_compressed_file(log_file_path) as f:
-                        for line_num, line in enumerate(f, 1):
-                            try:
-                                event_data = json.loads(line.strip())
-                                event_type = event_data.get("event_type")
-                                if event_type == "launch":
-                                    event_counts["launch"] += 1
-                                    print(
-                                        f"  Line {line_num}: event_type = 'launch' (count: {event_counts['launch']})"
-                                    )
-                                elif event_type == "compilation":
-                                    # Extract hash from compilation metadata
-                                    compilation_hash = (
-                                        event_data.get("payload", {})
-                                        .get("metadata", {})
-                                        .get("hash")
-                                    )
-                                    if compilation_hash:
-                                        compilation_hashes.add(compilation_hash)
-                                        print(
-                                            f"  Line {line_num}: event_type = 'compilation' (unique hash: {compilation_hash[:8]}...)"
-                                        )
-
-                                    # Check for SASS content in compilation events
-                                    file_content = event_data.get("payload", {}).get(
-                                        "file_content", {}
-                                    )
-                                    sass_files = [
-                                        key
-                                        for key in file_content.keys()
-                                        if key.endswith(".sass")
-                                    ]
-
-                                    if sass_files and not event_counts["sass_found"]:
-                                        event_counts["sass_found"] = True
-                                        sass_content = file_content[sass_files[0]]
-                                        print(f"✓ Found SASS file: {sass_files[0]}")
-                                        print(
-                                            f"  SASS content preview (first 200 chars): {sass_content[:200]}..."
-                                        )
-
-                                        # Verify SASS content looks like assembly
-                                        assert "Function:" in sass_content, (
-                                            "SASS content should contain function declaration"
-                                        )
-                                        # Basic check for NVIDIA GPU assembly patterns
-                                        assert any(
-                                            pattern in sass_content.lower()
-                                            for pattern in [
-                                                "mov",
-                                                "add",
-                                                "mul",
-                                                "ld",
-                                                "st",
-                                                "lop",
-                                                "s2r",
-                                            ]
-                                        ), (
-                                            "SASS content should contain GPU assembly instructions"
-                                        )
-
-                            except (json.JSONDecodeError, KeyError, TypeError) as e:
-                                print(f"  Line {line_num}: Error processing line - {e}")
-
-            # Add the count of unique compilation hashes to the event_counts
-            event_counts["compilation"] = len(compilation_hashes)
-            print(
-                f"Event type counts: {event_counts} (unique compilation hashes: {len(compilation_hashes)})"
-            )
-            return event_counts
-
-        # Verify event counts and conditional SASS extraction
-        event_counts = check_event_type_counts_in_logs(temp_dir_logs)
-        self.assertEqual(
-            event_counts["compilation"],
-            1,
-            f"Expected 1 unique 'compilation' hash, found {event_counts['compilation']}",
-        )
-        self.assertEqual(
-            event_counts["launch"],
-            2,
-            f"Expected 2 'launch' events, found {event_counts['launch']}",
-        )
-
-        # Conditionally verify SASS content: SASS is NVIDIA-only (derived
-        # from cubins via nvdisasm). The tool binary ships inside the
-        # triton wheel on every backend, so its mere presence cannot gate
-        # this — also require a non-AMD GPU.
-        if nvdisasm_available and not is_amd_gpu():
-            self.assertTrue(
-                event_counts["sass_found"],
-                "SASS content was not found in compilation events",
-            )
-            print("✓ Successfully verified SASS extraction functionality")
-        else:
-            print("⚠️  SASS verification skipped: nvdisasm not available or AMD GPU")
-
-        print(
-            "✓ Verified correct event type counts: 1 unique compilation hash, 2 launch events"
-        )
-
-        # Test parsing functionality
         tritonparse.parse.utils.unified_parse(
             source=temp_dir_logs, out=temp_dir_parsed, overwrite=True
         )
-        try:
-            # Verify parsing output
-            parsed_files = os.listdir(temp_dir_parsed)
-            self.assertGreater(
-                len(parsed_files), 0, "No files found in parsed output directory"
+        _, parsed = self._read_trace(temp_dir_parsed, ".ndjson.gz", "gzip")
+        if enable_sass:
+            self.assertEqual(
+                self._sass_files(parsed),
+                raw_sass,
+                f"SASS changed during parsing (compression={compression})",
             )
-
-            # Verify that SASS is preserved in parsed output
-            ndjson_gz_files = [f for f in parsed_files if f.endswith(".ndjson.gz")]
-            self.assertGreater(
-                len(ndjson_gz_files),
-                0,
-                "No .ndjson.gz files found in parsed output",
-            )
-
-            sass_found_in_parsed = False
-            for ndjson_gz_file in ndjson_gz_files:
-                ndjson_gz_path = os.path.join(temp_dir_parsed, ndjson_gz_file)
-                with gzip.open(ndjson_gz_path, "rt", encoding="utf-8") as f:
-                    for line in f:
-                        try:
-                            event_data = json.loads(line.strip())
-                            if event_data.get("event_type") == "compilation":
-                                file_content = event_data.get("payload", {}).get(
-                                    "file_content", {}
-                                )
-                                sass_files = [
-                                    key
-                                    for key in file_content.keys()
-                                    if key.endswith(".sass")
-                                ]
-                                if sass_files:
-                                    sass_found_in_parsed = True
-                                    print("✓ SASS content preserved in parsed output")
-                                    break
-                        except json.JSONDecodeError:
-                            continue
-
-                if sass_found_in_parsed:
-                    break
-
-            # Conditionally verify SASS content is preserved in parsed output
-            # (NVIDIA-only; see above).
-            if nvdisasm_available and not is_amd_gpu():
-                self.assertTrue(
-                    sass_found_in_parsed,
-                    "SASS content was not preserved in parsed output",
-                )
-            else:
-                print(
-                    "⚠️  SASS preservation verification skipped: nvdisasm not available or AMD GPU"
-                )
-
-        finally:
-            # Clean up
-            if TEST_KEEP_OUTPUT:
-                print(
-                    f"✓ Preserving temporary directory (TEST_KEEP_OUTPUT=1): {temp_dir}"
-                )
-            else:
-                shutil.rmtree(temp_dir)
-                print("✓ Cleaned up temporary directory")
-            tritonparse.structured_logging.clear_logging_config()
 
 
 if __name__ == "__main__":

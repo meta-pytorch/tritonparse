@@ -72,6 +72,9 @@ class InductorTracingTest(GPUTestBase):
         with tritonparse.context_manager.TritonParseManager(
             enable_trace_launch=True,
             split_inductor_compilations=split_inductor_compilations,
+            # ROCm benchmarking also launches a cache-flush kernel (_read).
+            # It has no Inductor frame and must not satisfy the launch checks.
+            kernel_allowlist="triton_*" if torch.version.hip else None,
             out=out_dir,
         ):
             x = torch.randn(512, 512, device=self.cuda_device)
