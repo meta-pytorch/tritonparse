@@ -2,8 +2,10 @@
 """Measure cold first calls and cached launches in isolated processes.
 
 Run with TRITONPARSE_RUN_BENCHMARKS=1 python -m unittest tests.gpu.test_trace_overhead -v
-The cold sample includes compilation and execution. Cached wall time includes
-host-side tracing and device completion. No machine-specific timing thresholds.
+init_ms times tracing setup alone. The cold sample includes compilation and execution.
+MLP launch tracing without Inductor JIT hook support (e.g. stock PyTorch 2.8)
+is skipped if the launches lack metadata. No partial baseline is printed.
+Cached wall time includes host-side tracing and device completion.
 """
 
 import json
@@ -18,13 +20,21 @@ from collections import Counter
 from pathlib import Path
 
 
-def _events(root: Path) -> Counter:
-    counts = Counter()
-    for path in (root / "logs").rglob("*.ndjson"):
-        with path.open() as stream:
-            for line in stream:
-                counts[json.loads(line)["event_type"]] += 1
-    return counts
+def _offsets(root: Path) -> dict[str, int]:
+    # Uncompressed NDJSON is flushed per event. Bound each file independently
+    # so neither warmups nor process teardown can count as cached launches.
+    return {
+        str(path.relative_to(root)): path.stat().st_size
+        for path in (root / "logs").rglob("*.ndjson")
+    }
+
+
+def _events(root: Path, start: dict[str, int], stop: dict[str, int]):
+    for name, end in stop.items():
+        with (root / name).open("rb") as stream:
+            stream.seek(start.get(name, 0))
+            while stream.tell() < end:
+                yield json.loads(stream.readline())
 
 
 _REPEATS = 7
@@ -33,6 +43,9 @@ _CALLS = 50
 
 def _measure(workload: str, mode: str, root: Path) -> None:
     import torch
+
+    # Otherwise init() and first-call stack capture pay different import costs.
+    import torch._inductor.config as inductor_config
     from tests.gpu.test_launch_tracing import add_kernel
     from tritonparse.structured_logging import init
 
@@ -62,12 +75,15 @@ def _measure(workload: str, mode: str, root: Path) -> None:
             def run():
                 return compiled(x)
 
+        init_ms = 0.0
         if mode != "off":
+            start = time.perf_counter_ns()
             init(
                 str(root / "logs"),
                 enable_trace_launch=mode == "launch",
                 compression="none",
             )
+            init_ms = (time.perf_counter_ns() - start) / 1e6
         torch.cuda.synchronize()
         start = time.perf_counter_ns()
         result = run()
@@ -78,7 +94,7 @@ def _measure(workload: str, mode: str, root: Path) -> None:
         for _ in range(10):
             run()
         torch.cuda.synchronize()
-        before = _events(root)
+        before = _offsets(root)
         samples = []
         for _ in range(_REPEATS):
             start = time.perf_counter_ns()
@@ -86,10 +102,14 @@ def _measure(workload: str, mode: str, root: Path) -> None:
                 run()
             torch.cuda.synchronize()
             samples.append((time.perf_counter_ns() - start) / (_CALLS * 1000))
+        after = _offsets(root)
     metrics = {
+        "init_ms": init_ms,
+        "has_inductor_hook": hasattr(inductor_config, "run_jit_post_compile_hook"),
+        "after": after,
         "first_ms": first_ms,
         "cached_us": statistics.median(samples),
-        "before": dict(before),
+        "before": before,
     }
     (root / "result.json").write_text(json.dumps(metrics))
 
@@ -110,6 +130,7 @@ class TraceOverheadTest(unittest.TestCase):
                 TRITON_CACHE_DIR=str(root / "triton"),
                 TORCHINDUCTOR_CACHE_DIR=str(root / "inductor"),
                 TORCHINDUCTOR_COMPILE_THREADS="1",
+                TORCHINDUCTOR_CUDAGRAPHS="0",
                 TORCHINDUCTOR_FX_GRAPH_CACHE="0",
             )
             subprocess.run(
@@ -125,21 +146,77 @@ class TraceOverheadTest(unittest.TestCase):
                 check=True,
                 timeout=300,
             )
-            counts = _events(root)
             metrics = json.loads((root / "result.json").read_text())
-            before = Counter(metrics.pop("before"))
-            self.assertEqual(counts["compilation"] > 0, mode != "off")
-            self.assertEqual(counts["compilation"], before["compilation"])
-            launches = counts["launch"] - before["launch"]
-            if mode == "launch":
-                self.assertGreaterEqual(launches, _REPEATS * _CALLS)
-                self.assertEqual(launches % (_REPEATS * _CALLS), 0)
-            else:
-                self.assertEqual(counts["launch"], 0)
-            metrics["cached_launches"] = launches
-            self.assertGreater(metrics["first_ms"], 0)
-            self.assertGreater(metrics["cached_us"], 0)
-            return {**metrics, "events": dict(counts)}
+            return self._validate(root, workload, mode, metrics)
+
+    def _validate(self, root, workload, mode, metrics):
+        before = metrics.pop("before")
+        after = metrics.pop("after")
+        has_hook = metrics.pop("has_inductor_hook")
+        self.assertGreater(metrics["first_ms"], 0)
+        self.assertGreater(metrics["cached_us"], 0)
+        if mode == "off":
+            self.assertEqual(metrics["init_ms"], 0)
+        else:
+            self.assertGreater(metrics["init_ms"], 0)
+
+        counts = Counter()
+        hashes = set()
+        for event in _events(root, {}, before):
+            counts[event["event_type"]] += 1
+            if event["event_type"] == "compilation":
+                kernel_hash = event["payload"]["metadata"]["hash"]
+                self.assertIsInstance(kernel_hash, str)
+                self.assertTrue(kernel_hash.strip())
+                hashes.add(kernel_hash)
+        self.assertEqual(bool(hashes), mode != "off")
+
+        launches = missing = 0
+        for event in _events(root, before, after):
+            kind = event["event_type"]
+            counts[kind] += 1
+            self.assertNotEqual(kind, "compilation", "recompiled during timing")
+            if kind != "launch":
+                continue
+            launches += 1
+            if "compilation_metadata" not in event and "extracted_args" not in event:
+                missing += 1
+                continue
+            metadata = event.get("compilation_metadata")
+            self.assertIsInstance(metadata, dict)
+            kernel_hash = metadata.get("hash")
+            self.assertIsInstance(kernel_hash, str)
+            self.assertIn(
+                kernel_hash, hashes, f"cached launch {launches}: unrecorded hash"
+            )
+            args = event.get("extracted_args")
+            self.assertIsInstance(args, dict)
+            types = set()
+            for arg in args.values():
+                self.assertIsInstance(arg, dict)
+                self.assertIsInstance(arg.get("type"), str)
+                self.assertTrue(arg["type"].strip())
+                types.add(arg["type"])
+            # Both workloads pass tensors. Empty and capture-only records
+            # must not qualify as full argument extraction.
+            self.assertIn(
+                "tensor", types, f"cached launch {launches}: missing tensor args"
+            )
+
+        if mode == "launch":
+            self.assertGreaterEqual(launches, _REPEATS * _CALLS)
+            self.assertEqual(launches % (_REPEATS * _CALLS), 0)
+            if workload == "mlp" and not has_hook and missing == launches:
+                self.skipTest(
+                    "Unsupported MLP launch tracing: Inductor lacks "
+                    "run_jit_post_compile_hook and no cached launch has metadata"
+                )
+            self.assertEqual(
+                missing, 0, f"{missing}/{launches} cached launches lack metadata"
+            )
+        else:
+            self.assertEqual(counts["launch"], 0)
+        return {**metrics, "cached_launches": launches, "events": dict(counts)}
 
     def test_overhead(self):
         import torch
