@@ -578,9 +578,6 @@ def convert(obj):
     Returns:
         A serializable version of the input object where dataclasses are converted to dictionaries
     """
-    import torch
-    from triton.language.core import constexpr, dtype
-
     # 1. primitives that JSON already supports  -------------------------------
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
@@ -626,6 +623,10 @@ def convert(obj):
         if hasattr(obj, "name"):
             layout_info["name"] = convert(obj.name)
         return layout_info
+
+    # Keep imports off the recursive path for JSON scalars and containers.
+    import torch
+    from triton.language.core import constexpr, dtype
 
     # 4. Common Triton constexpr objects
     if isinstance(obj, constexpr):

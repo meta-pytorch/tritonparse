@@ -134,6 +134,21 @@ class TestStructuredLogging(GPUTestBase):
         }
 
         self.assertEqual(convert(nested_structure), expected_nested)
+        # JSON scalars and nested containers share a fast path, but Triton
+        # and torch values inside the same record still need conversion.
+        self.assertEqual(
+            convert(
+                {"nested": [tl.constexpr(4), tl.float32, torch.float32, float("inf")]}
+            ),
+            {
+                "nested": [
+                    4,
+                    "triton.language.core.dtype('fp32')",
+                    "torch.float32",
+                    "inf",
+                ]
+            },
+        )
         print("✓ Convert function tests passed")
 
     def _enable_sass(self) -> bool:
