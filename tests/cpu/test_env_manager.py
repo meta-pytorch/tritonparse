@@ -2,6 +2,7 @@
 
 """Tests for EnvironmentManager (CPU-only, no GPU required)."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,13 @@ from unittest.mock import MagicMock, patch
 
 class EnvironmentManagerTest(unittest.TestCase):
     """Tests for EnvironmentManager class."""
+
+    def setUp(self):
+        # These tests cover conda mode, the default: ignore USE_UV from the shell.
+        environ = patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("USE_UV", None)
 
     def test_init(self):
         """Test EnvironmentManager initialization."""
@@ -338,6 +346,98 @@ class EnvironmentManagerTest(unittest.TestCase):
         self.assertEqual(calls[2][0], "conda")
         self.assertEqual(calls[2][1], "create")
         self.assertIn("python=3.12", calls[2])
+
+
+class EnvironmentManagerPackageManagerTest(unittest.TestCase):
+    """USE_UV=1 uses the uv virtual environment in VIRTUAL_ENV instead of conda."""
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmp = Path(tmpdir.name)
+        self.venv = self.tmp / "venv"
+        (self.venv / "bin").mkdir(parents=True)
+        (self.venv / "bin" / "activate").write_text("")
+
+        environ = patch.dict(os.environ, {"USE_UV": "1", "VIRTUAL_ENV": str(self.venv)})
+        environ.start()
+        self.addCleanup(environ.stop)
+
+        # No repository is cloned or fetched.
+        git = patch("tritonparse.bisect.env_manager.ensure_git_repo")
+        self.ensure_git_repo = git.start()
+        self.addCleanup(git.stop)
+        self.commands = []
+
+    def _manager(self, uv_installed=True, conda_installed=False):
+        """EnvironmentManager whose commands are recorded, not run."""
+        from tritonparse.bisect.env_manager import EnvironmentManager
+
+        manager = EnvironmentManager(self.tmp / "triton", MagicMock())
+
+        def mock_run_command(cmd, cwd=None):
+            self.commands.append(cmd)
+            result = MagicMock()
+            result.success = (cmd[0] == "uv" and uv_installed) or (
+                cmd[0] == "conda" and conda_installed
+            )
+            result.stdout = "triton_bisect  /envs/triton_bisect\n"
+            result.stderr = ""
+            return result
+
+        manager.executor.run_command = mock_run_command
+        return manager
+
+    def test_uv_mode_uses_virtual_env_without_conda(self):
+        self._manager().ensure_environment("triton_bisect")
+        self.assertEqual(self.ensure_git_repo.call_count, 2)
+        self.assertEqual(self.commands, [["uv", "--version"]])
+
+    def test_uv_mode_requires_virtual_env(self):
+        del os.environ["VIRTUAL_ENV"]
+        with self.assertRaisesRegex(RuntimeError, "VIRTUAL_ENV is not set"):
+            self._manager().ensure_environment("triton_bisect")
+        self.assertEqual(self.commands, [["uv", "--version"]])
+
+    def test_uv_mode_requires_activate_script(self):
+        (self.venv / "bin" / "activate").unlink()
+        with self.assertRaisesRegex(RuntimeError, "has no bin/activate"):
+            self._manager().ensure_environment("triton_bisect")
+
+    def test_uv_mode_requires_uv(self):
+        with self.assertRaisesRegex(RuntimeError, "uv not found"):
+            self._manager(uv_installed=False).ensure_environment("triton_bisect")
+        self.assertEqual(self.commands, [["uv", "--version"]])
+
+    def test_conda_mode_by_default_and_with_use_uv_0(self):
+        for use_uv in (None, "0"):
+            with self.subTest(USE_UV=use_uv):
+                os.environ.pop("USE_UV", None)
+                if use_uv is not None:
+                    os.environ["USE_UV"] = use_uv
+                self.commands.clear()
+                manager = self._manager(conda_installed=True)
+                manager.ensure_environment("triton_bisect")
+                self.assertEqual(
+                    self.commands, [["conda", "--version"], ["conda", "env", "list"]]
+                )
+
+    def test_uv_mode_status_checks_uv_not_conda(self):
+        status = self._manager().check_environment_status()
+        self.assertTrue(status["uv_available"])
+        self.assertTrue(status["venv_available"])
+        self.assertNotIn("conda_available", status)
+        self.assertEqual(self.commands, [["uv", "--version"]])
+
+        del os.environ["VIRTUAL_ENV"]
+        self.assertFalse(self._manager().check_environment_status()["venv_available"])
+
+    def test_uv_mode_print_status_reports_virtual_env(self):
+        manager = self._manager()
+        manager.print_status()
+        lines = [call.args[0] for call in manager.logger.info.call_args_list]
+        self.assertIn(f"🐍 uv virtual environment: {self.venv}", lines)
+        self.assertNotIn("🐍 Conda", lines)
 
 
 if __name__ == "__main__":

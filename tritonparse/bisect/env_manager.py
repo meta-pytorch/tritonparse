@@ -6,7 +6,7 @@ Environment Manager for LLVM bisect.
 Manages the setup and maintenance of environment required for LLVM bisect:
 - Triton repository (from GitHub)
 - LLVM repository (from GitHub)
-- Conda environment
+- Conda environment, or the uv virtual environment in VIRTUAL_ENV when USE_UV=1
 
 This is useful for auto-setup when running bisect from environments that
 don't already have the required repositories cloned.
@@ -19,10 +19,12 @@ Usage:
         --test-script ~/test.py
 """
 
+import os
 import platform
 from pathlib import Path
 from typing import Dict, Optional
 
+from tritonparse.bisect.config import get_config
 from tritonparse.bisect.executor import ShellExecutor
 from tritonparse.bisect.git_utils import ensure_git_repo, verify_git_repo
 from tritonparse.bisect.logger import BisectLogger
@@ -35,7 +37,8 @@ class EnvironmentManager:
     Responsibilities:
     - Clone/update Triton repository from GitHub
     - Clone/update LLVM repository from GitHub
-    - Create/verify conda environment with required dependencies
+    - Create/verify conda environment with required dependencies, or verify
+      the uv virtual environment when USE_UV=1
 
     Example:
         >>> logger = BisectLogger("./logs")
@@ -75,29 +78,38 @@ class EnvironmentManager:
         This method:
         1. Clones or updates Triton repository
         2. Clones or updates LLVM repository
-        3. Creates or verifies conda environment
+        3. Creates or verifies conda environment, or with USE_UV=1 verifies
+           the uv virtual environment in VIRTUAL_ENV (conda is not used)
 
         Args:
-            conda_env: Name of conda environment to use.
+            conda_env: Name of conda environment to use (not used with USE_UV=1).
 
         Raises:
             subprocess.CalledProcessError: If git or conda commands fail.
-            RuntimeError: If conda is not available.
+            RuntimeError: If conda is not available, or with USE_UV=1, if uv
+                or the virtual environment is not available.
         """
         self.logger.info("")
         self.logger.info("=" * 60)
         self.logger.info("Setting up environment...")
         self.logger.info("=" * 60)
 
+        use_uv = get_config().use_uv
         self._ensure_triton_repo()
         self._ensure_llvm_repo()
-        self._ensure_conda_env(conda_env)
+        if use_uv:
+            venv_dir = self._ensure_uv_env()
+        else:
+            self._ensure_conda_env(conda_env)
 
         self.logger.info("")
         self.logger.info("✅ Environment setup complete!")
         self.logger.info(f"   Triton: {self.triton_dir}")
         self.logger.info(f"   LLVM:   {self.llvm_dir}")
-        self.logger.info(f"   Conda:  {conda_env}")
+        if use_uv:
+            self.logger.info(f"   uv venv: {venv_dir}")
+        else:
+            self.logger.info(f"   Conda:  {conda_env}")
         self.logger.info("=" * 60)
         self.logger.info("")
 
@@ -219,6 +231,49 @@ class EnvironmentManager:
         else:
             self.logger.info(f"   ✅ Conda environment '{env_name}' already exists")
 
+    def _ensure_uv_env(self) -> Path:
+        """
+        Verify the uv virtual environment used when USE_UV=1.
+
+        As in bisect_torch.sh, uv mode uses the virtual environment in
+        VIRTUAL_ENV, which the bisect scripts activate, and does not need
+        conda.
+
+        Returns:
+            Path of the virtual environment.
+
+        Raises:
+            RuntimeError: If uv is not installed, VIRTUAL_ENV is not set, or
+                VIRTUAL_ENV has no bin/activate script.
+        """
+        self.logger.info("")
+        self.logger.info("🐍 Checking uv virtual environment (USE_UV=1)")
+
+        result = self.executor.run_command(["uv", "--version"])
+        if not result.success:
+            raise RuntimeError(
+                "uv not found, but USE_UV=1. Install uv "
+                "(https://docs.astral.sh/uv/getting-started/installation/) "
+                "or unset USE_UV to use conda."
+            )
+
+        venv = os.environ.get("VIRTUAL_ENV", "")
+        if not venv:
+            raise RuntimeError(
+                "VIRTUAL_ENV is not set (required when USE_UV=1). Create and "
+                "activate a virtual environment, for example:\n"
+                "  uv venv --seed --python 3.12 ~/triton_bisect_venv\n"
+                "  source ~/triton_bisect_venv/bin/activate"
+            )
+        venv_dir = Path(venv)
+        if not (venv_dir / "bin" / "activate").is_file():
+            raise RuntimeError(
+                f"VIRTUAL_ENV is not a virtual environment: {venv_dir} "
+                "has no bin/activate"
+            )
+        self.logger.info(f"   ✅ uv virtual environment: {venv_dir}")
+        return venv_dir
+
     def check_environment_status(self) -> Dict[str, bool]:
         """
         Check environment status (for diagnostics).
@@ -229,7 +284,10 @@ class EnvironmentManager:
             - triton_is_valid_repo: Whether it's a valid git repo (verified via git rev-parse)
             - llvm_exists: Whether LLVM directory exists
             - llvm_is_valid_repo: Whether it's a valid git repo (verified via git rev-parse)
-            - conda_available: Whether conda is available
+            - conda_available: Whether conda is available (not checked with USE_UV=1)
+            - uv_available: Whether uv is available (only with USE_UV=1)
+            - venv_available: Whether VIRTUAL_ENV is set and has bin/activate
+              (only with USE_UV=1)
         """
         status: Dict[str, bool] = {}
 
@@ -248,6 +306,15 @@ class EnvironmentManager:
             status["llvm_is_valid_repo"] = is_valid
         else:
             status["llvm_is_valid_repo"] = False
+
+        if get_config().use_uv:
+            result = self.executor.run_command(["uv", "--version"])
+            status["uv_available"] = result.success
+            venv = os.environ.get("VIRTUAL_ENV", "")
+            status["venv_available"] = (
+                bool(venv) and (Path(venv) / "bin" / "activate").is_file()
+            )
+            return status
 
         # Conda
         result = self.executor.run_command(
@@ -281,9 +348,19 @@ class EnvironmentManager:
             f"   Valid Git Repo: {'✅' if status['llvm_is_valid_repo'] else '❌'}"
         )
 
-        self.logger.info("🐍 Conda")
-        self.logger.info(
-            f"   Available:      {'✅' if status['conda_available'] else '❌'}"
-        )
+        if "conda_available" in status:
+            self.logger.info("🐍 Conda")
+            self.logger.info(
+                f"   Available:      {'✅' if status['conda_available'] else '❌'}"
+            )
+        else:
+            venv = os.environ.get("VIRTUAL_ENV") or "(VIRTUAL_ENV not set)"
+            self.logger.info(f"🐍 uv virtual environment: {venv}")
+            self.logger.info(
+                f"   uv Available:   {'✅' if status['uv_available'] else '❌'}"
+            )
+            self.logger.info(
+                f"   Venv Available: {'✅' if status['venv_available'] else '❌'}"
+            )
         self.logger.info("=" * 60)
         self.logger.info("")

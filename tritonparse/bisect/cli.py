@@ -112,7 +112,8 @@ def _add_bisect_args(parser: argparse.ArgumentParser) -> None:
         "--conda-env",
         type=str,
         default="triton_bisect",
-        help="Conda environment name (default: triton_bisect)",
+        help="Conda environment name (default: triton_bisect). Not used with "
+        "USE_UV=1, which uses the virtual environment in VIRTUAL_ENV",
     )
     parser.add_argument(
         "--log-dir",
@@ -191,7 +192,8 @@ def _add_bisect_args(parser: argparse.ArgumentParser) -> None:
         "--auto-env-setup",
         action="store_true",
         help="Automatically set up environment before running bisect. "
-        "Clones/updates Triton and LLVM repos at --triton-dir, creates conda env. "
+        "Clones/updates Triton and LLVM repos at --triton-dir, creates conda env "
+        "(with USE_UV=1, checks the uv virtual environment in VIRTUAL_ENV instead). "
         "Use with --llvm-only.",
     )
 
@@ -1168,7 +1170,8 @@ def _handle_llvm_only(args: argparse.Namespace) -> int:
     find the culprit LLVM commit directly.
 
     When --auto-env-setup is provided, first sets up the environment
-    (clones repos, creates conda env) before running bisect.
+    (clones repos, creates conda env, or with USE_UV=1 checks the uv virtual
+    environment) before running bisect.
 
     Args:
         args: Parsed arguments including triton_dir, test_script,
