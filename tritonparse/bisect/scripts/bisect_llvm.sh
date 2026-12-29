@@ -43,7 +43,12 @@ Required Environment Variables:
   TEST_SCRIPT      Test script path
 
 Optional Environment Variables (with defaults):
-  CONDA_ENV        Conda environment name (default: triton_bisect)
+  USE_UV           Set to 1 to use the uv virtual environment in VIRTUAL_ENV
+                   instead of conda (default: 0)
+  VIRTUAL_ENV      uv virtual environment to activate (required when USE_UV=1).
+                   Triton's make targets run "python3 -m pip", so create it
+                   with "uv venv --seed"
+  CONDA_ENV        Conda environment name (default: triton_bisect, when USE_UV=0)
   TEST_ARGS        Arguments to test script (default: empty)
   LOG_DIR          Log directory (default: ./bisect_logs in Triton dir)
   COMPAT_MODE      Compatibility check mode (default: 0)
@@ -95,6 +100,7 @@ fi
 
 # Default values
 CONDA_ENV=${CONDA_ENV:-triton_bisect}
+USE_UV=${USE_UV:-0}
 TRITON_DIR=${TRITON_DIR:-""}
 TEST_SCRIPT=${TEST_SCRIPT:-""}
 TEST_ARGS=${TEST_ARGS:-""}
@@ -150,10 +156,17 @@ if [ ! -d "$TRITON_DIR" ]; then
   exit 128
 fi
 
+if [ "$USE_UV" = "1" ] && [ -z "$VIRTUAL_ENV" ]; then
+  echo "ERROR: VIRTUAL_ENV is not set (required when USE_UV=1)"
+  exit 128
+fi
+
 # Convert all path variables to absolute paths to avoid issues after cd
 TEST_SCRIPT=$(realpath "$TEST_SCRIPT")
 TRITON_DIR=$(realpath "$TRITON_DIR")
-CONDA_DIR=$(realpath "$CONDA_DIR")
+if [ "$USE_UV" != "1" ]; then
+  CONDA_DIR=$(realpath "$CONDA_DIR")
+fi
 
 # Get LLVM commit information
 LLVM_COMMIT=$(git rev-parse HEAD)
@@ -195,7 +208,11 @@ log_output() {
   echo "Triton Dir: $TRITON_DIR"
   echo "Test Script: $TEST_SCRIPT"
   echo "Test Args: $TEST_ARGS"
-  echo "Conda Env: $CONDA_ENV"
+  if [ "$USE_UV" = "1" ]; then
+    echo "uv Virtualenv: $VIRTUAL_ENV"
+  else
+    echo "Conda Env: $CONDA_ENV"
+  fi
   echo "========================"
   echo ""
 } | log_output
@@ -209,18 +226,27 @@ cd "$TRITON_DIR" || {
 git submodule update --init --recursive 2>&1 | log_output
 echo "" | log_output
 
-# Activate conda environment
-echo "Activating conda environment: $CONDA_ENV" | log_output
-source ${CONDA_DIR}/bin/activate
-if [ $? -ne 0 ]; then
-  echo "ERROR: Cannot activate conda" | log_output
-  exit 128
-fi
+# Activate the uv virtual environment or the conda environment
+if [ "$USE_UV" = "1" ]; then
+  echo "Activating uv virtual environment: $VIRTUAL_ENV" | log_output
+  # shellcheck source=/dev/null
+  if ! source "${VIRTUAL_ENV}/bin/activate"; then
+    echo "ERROR: Cannot activate uv virtual environment: $VIRTUAL_ENV" | log_output
+    exit 128
+  fi
+else
+  echo "Activating conda environment: $CONDA_ENV" | log_output
+  source ${CONDA_DIR}/bin/activate
+  if [ $? -ne 0 ]; then
+    echo "ERROR: Cannot activate conda" | log_output
+    exit 128
+  fi
 
-conda activate "$CONDA_ENV"
-if [ $? -ne 0 ]; then
-  echo "ERROR: Failed to activate conda environment: $CONDA_ENV" | log_output
-  exit 128
+  conda activate "$CONDA_ENV"
+  if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to activate conda environment: $CONDA_ENV" | log_output
+    exit 128
+  fi
 fi
 
 # Change to Triton directory for building

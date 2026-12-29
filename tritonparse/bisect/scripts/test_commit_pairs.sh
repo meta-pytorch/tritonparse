@@ -33,8 +33,13 @@ Required Environment Variables:
   COMMITS_CSV         CSV file containing (triton_commit,llvm_commit) pairs
 
 Optional Environment Variables (with defaults):
-  CONDA_ENV           Conda environment name (default: triton_bisect)
-  CONDA_DIR           Conda directory (default: $HOME/miniconda3)
+  USE_UV              Set to 1 to use the uv virtual environment in VIRTUAL_ENV
+                      instead of conda (default: 0)
+  VIRTUAL_ENV         uv virtual environment to activate (required when USE_UV=1).
+                      Triton's make targets run "python3 -m pip", so create it
+                      with "uv venv --seed"
+  CONDA_ENV           Conda environment name (default: triton_bisect, when USE_UV=0)
+  CONDA_DIR           Conda directory (default: $HOME/miniconda3, when USE_UV=0)
   LOG_DIR             Log directory (default: ./bisect_logs)
   TEST_ARGS           Arguments for test script (default: empty)
   BUILD_COMMAND       Custom build command template (default: LLVM_COMMIT_HASH={LLVM_COMMIT} make dev-install-llvm)
@@ -103,6 +108,7 @@ TEST_SCRIPT=${TEST_SCRIPT:-""}
 COMMITS_CSV=${COMMITS_CSV:-""}
 CONDA_ENV=${CONDA_ENV:-triton_bisect}
 CONDA_DIR=${CONDA_DIR:-$HOME/miniconda3}
+USE_UV=${USE_UV:-0}
 LOG_DIR=${LOG_DIR:-./bisect_logs}
 TEST_ARGS=${TEST_ARGS:-""}
 BUILD_COMMAND=${BUILD_COMMAND:-""}
@@ -149,6 +155,11 @@ if [ ! -f "$TEST_SCRIPT" ]; then
   exit 1
 fi
 
+if [ "$USE_UV" = "1" ] && [ -z "$VIRTUAL_ENV" ]; then
+  echo "ERROR: VIRTUAL_ENV is not set (required when USE_UV=1)"
+  exit 1
+fi
+
 # Validate that TRITON_DIR is a git repository
 cd "$TRITON_DIR" || exit 1
 if [ ! -d .git ]; then
@@ -160,7 +171,9 @@ fi
 TRITON_DIR=$(realpath "$TRITON_DIR")
 TEST_SCRIPT=$(realpath "$TEST_SCRIPT")
 COMMITS_CSV=$(realpath "$COMMITS_CSV")
-CONDA_DIR=$(realpath "$CONDA_DIR")
+if [ "$USE_UV" != "1" ]; then
+  CONDA_DIR=$(realpath "$CONDA_DIR")
+fi
 
 # Create log directory and convert to absolute path
 mkdir -p "$LOG_DIR"
@@ -211,27 +224,41 @@ FOUND_BAD=false
   echo "Test Args: $TEST_ARGS"
   echo "CSV File: $COMMITS_CSV"
   echo "Total Pairs: $TOTAL_PAIRS"
-  echo "Conda Env: $CONDA_ENV"
+  if [ "$USE_UV" = "1" ]; then
+    echo "uv Virtualenv: $VIRTUAL_ENV"
+  else
+    echo "Conda Env: $CONDA_ENV"
+  fi
   echo "Log File: $LOG_FILE"
   echo "========================================"
   echo ""
 } | tee "$LOG_FILE"
 
-# ============ Activate Conda ============
-echo "Activating conda environment: $CONDA_ENV" | tee -a "$LOG_FILE"
-source ${CONDA_DIR}/bin/activate
-if [ $? -ne 0 ]; then
-  echo "ERROR: Cannot activate conda" | tee -a "$LOG_FILE"
-  exit 1
-fi
+# ============ Activate Environment ============
+if [ "$USE_UV" = "1" ]; then
+  echo "Activating uv virtual environment: $VIRTUAL_ENV" | tee -a "$LOG_FILE"
+  # shellcheck source=/dev/null
+  if ! source "${VIRTUAL_ENV}/bin/activate"; then
+    echo "ERROR: Cannot activate uv virtual environment: $VIRTUAL_ENV" | tee -a "$LOG_FILE"
+    exit 1
+  fi
+  echo "✅ uv virtual environment activated" | tee -a "$LOG_FILE"
+else
+  echo "Activating conda environment: $CONDA_ENV" | tee -a "$LOG_FILE"
+  source ${CONDA_DIR}/bin/activate
+  if [ $? -ne 0 ]; then
+    echo "ERROR: Cannot activate conda" | tee -a "$LOG_FILE"
+    exit 1
+  fi
 
-conda activate "$CONDA_ENV"
-if [ $? -ne 0 ]; then
-  echo "ERROR: Failed to activate conda environment: $CONDA_ENV" | tee -a "$LOG_FILE"
-  exit 1
-fi
+  conda activate "$CONDA_ENV"
+  if [ $? -ne 0 ]; then
+    echo "ERROR: Failed to activate conda environment: $CONDA_ENV" | tee -a "$LOG_FILE"
+    exit 1
+  fi
 
-echo "✅ Conda environment activated" | tee -a "$LOG_FILE"
+  echo "✅ Conda environment activated" | tee -a "$LOG_FILE"
+fi
 echo "" | tee -a "$LOG_FILE"
 
 # ============ Main Loop ============
@@ -350,9 +377,13 @@ while IFS=, read -r triton_commit llvm_commit || [ -n "$triton_commit" ]; do
     echo "  - Removing LLVM build directory..." | tee -a "$LOG_FILE"
     rm -rf .llvm-project/build 2>&1 | tee -a "$LOG_FILE" || true
 
-    # Uninstall old triton from pip
+    # Uninstall old triton from the active environment
     echo "  - Uninstalling old triton package..." | tee -a "$LOG_FILE"
-    pip uninstall -y triton 2>&1 | tee -a "$LOG_FILE" || true
+    if [ "$USE_UV" = "1" ]; then
+      uv pip uninstall triton 2>&1 | tee -a "$LOG_FILE" || true
+    else
+      pip uninstall -y triton 2>&1 | tee -a "$LOG_FILE" || true
+    fi
 
     # Clean Python cache files
     echo "  - Cleaning Python cache files..." | tee -a "$LOG_FILE"
