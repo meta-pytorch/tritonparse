@@ -382,7 +382,7 @@ def process_ir(
     other_mappings: List[Any] | None = None,
     metadata: Dict[str, Any] | None = None,
     stage_name: str | None = None,
-):
+) -> Dict[str, Dict[str, Any]]:
     ir_content = load_ir_contents(key, file_content, file_path)
     if not ir_content:
         return {}
